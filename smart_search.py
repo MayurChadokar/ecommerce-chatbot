@@ -218,6 +218,23 @@ def deterministic(query, taxonomy):
                 raise ValueError("Please search one product category at a time")
             categories = overlap
             remaining = re.sub(phrase_pattern(alias), " ", remaining)
+    # Resolve a single, unambiguous product-type typo locally (earphon ->
+    # earphone). This avoids making common misspellings depend on the AI while
+    # a conservative score and uniqueness margin keep descriptive words from
+    # being silently changed into unrelated catalogue categories.
+    unresolved_type = remaining.strip(" ?!.,")
+    if not categories and len(unresolved_type) >= 5 and re.fullmatch(r"[^\W\d_]+", unresolved_type):
+        fuzzy_aliases = [(SequenceMatcher(None, unresolved_type, alias).ratio(), alias, values)
+                         for alias, values in aliases.items()
+                         if " " not in alias and len(alias) >= 5]
+        fuzzy_aliases.sort(key=lambda item: item[0], reverse=True)
+        if (fuzzy_aliases and fuzzy_aliases[0][0] >= .88
+                and (len(fuzzy_aliases) == 1
+                     or fuzzy_aliases[0][0] - fuzzy_aliases[1][0] >= .06)):
+            _, corrected_type, categories = fuzzy_aliases[0]
+            categories = list(categories)
+            corrections.append({"from": unresolved_type, "to": corrected_type})
+            remaining = " "
     preferences = [p for p in PREFERENCES if re.search(phrase_pattern(p), remaining)]
     words = [w for w in remaining.split() if w not in STOP and w not in preferences]
     residual = " ".join(words).strip(" ?!.,")
@@ -714,6 +731,16 @@ def literal_match(term, record):
     return " " + " ".join(tokens(term)) + " " in haystack
 
 
+def product_prefix_match(term, record):
+    """Conservative autocomplete match for one short product-name word."""
+    parts = tokens(term)
+    if len(parts) != 1 or not parts[0].isalpha() or not 3 <= len(parts[0]) <= 6:
+        return False
+    product_words = tokens(" ".join(str(record.get(key, ""))
+                                   for key in ("product_name", "category")))
+    return any(word.startswith(parts[0]) for word in product_words)
+
+
 def semantic_retrieval_query(intent, normalized_query):
     """Build embedding text only from the grounded interpretation."""
     parts = [*intent.brands, *intent.categories, intent.model,
@@ -976,6 +1003,30 @@ class SmartSearch:
         requested = deterministic(query, {**taxonomy, "categories": [], "categoryTree": []})[0].brands
         applied_brands, brand_resolution = resolve_brands(
             requested, intent.brands, intent.categories, taxonomy, query, brand_match)
+        # Catalogue feeds sometimes store a requested subtype under its active
+        # parent for a particular brand (Apple earphones under Headphones). If
+        # the exact brand/category pair is known-empty, walk the catalogue tree
+        # to the nearest indexed parent instead of returning an empty result.
+        if not selected and applied_brands and intent.categories:
+            supported = {category for brand in applied_brands
+                         for category in taxonomy.get("brandCategories", {}).get(brand, [])}
+            if not set(intent.categories).intersection(supported):
+                nodes = {node["name"]: node for node in taxonomy.get("categoryTree", [])}
+                nodes_by_id = {str(node["id"]): node for node in taxonomy.get("categoryTree", [])}
+                replacements = []
+                for category_name in intent.categories:
+                    node = nodes.get(category_name)
+                    while node:
+                        node = nodes_by_id.get(str(node.get("parentId")))
+                        if node and node.get("active") and node["name"] in supported:
+                            replacements.append(node["name"])
+                            break
+                if replacements:
+                    original_categories = list(intent.categories)
+                    intent.categories = sorted(set(replacements))
+                    resolution.update(matchedCategories=list(intent.categories),
+                                      relaxedCategories=original_categories,
+                                      matchType="related_product")
         if intent.price_min is not None and intent.price_max is not None and intent.price_min > intent.price_max:
             raise ValueError("Minimum budget exceeds maximum budget")
         filters = {"source": {"$eq": "sql_snapshot"}, "embedding_model": {"$eq": EMBEDDING_MODEL},
@@ -1081,7 +1132,8 @@ class SmartSearch:
             unchanged_attributes = [a for a in intent.attributes if a not in category_attributes]
             exact_sku = bool(sku and normalize(record.get("sku", "")) == normalize(sku))
             if not exact_sku and not all(
-                    literal_match(a, record) for a in [*unchanged_attributes, intent.model] if a):
+                    literal_match(a, record) or product_prefix_match(a, record)
+                    for a in [*unchanged_attributes, intent.model] if a):
                 continue
             if all(literal_match(a, record) for a in category_attributes):
                 eligible.append(record)
