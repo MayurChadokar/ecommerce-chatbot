@@ -221,16 +221,27 @@ def deterministic(query, taxonomy):
     preferences = [p for p in PREFERENCES if re.search(phrase_pattern(p), remaining)]
     words = [w for w in remaining.split() if w not in STOP and w not in preferences]
     residual = " ".join(words).strip(" ?!.,")
-    # Compact alpha-numeric strings are normally catalogue model codes (F35,
-    # S24, A55, RT1), not product categories or soft attributes. Resolve these
-    # locally so provider classification cannot stop before Pinecone retrieval.
-    model = residual if re.fullmatch(
-        r"(?=[a-z0-9-]*[a-z])(?=[a-z0-9-]*\d)[a-z0-9]+(?:-[a-z0-9]+)*", residual
-    ) else ""
+    # Product titles commonly contain a punctuated catalogue code (MU8F2HN/A,
+    # SM-S928BZKCINS, WH-1000XM5). Pick the strongest code-like token even when
+    # it is embedded in a full title. This keeps exact SKU retrieval available
+    # without maintaining product-specific aliases.
+    code_candidates = re.findall(r"(?<!\w)[a-z0-9]+(?:[./_-][a-z0-9]+)*(?!\w)", residual)
+    code_candidates = [value for value in code_candidates
+                       if re.search(r"[a-z]", value) and re.search(r"\d", value)
+                       and not re.fullmatch(
+                           r"\d+(?:\.\d+)?(?:gb|tb|mp|mah|hz|w|kw|l|inch|ton|star|nd|rd|st|th)",
+                           value)]
+    def code_score(value):
+        punctuation = bool(re.search(r"[./_-]", value))
+        transitions = len(re.findall(r"(?<=[a-z])(?=\d)|(?<=\d)(?=[a-z])", value))
+        return (punctuation, transitions, len(value))
+    model = max(code_candidates, key=code_score) if code_candidates else ""
+    if model:
+        residual = re.sub(phrase_pattern(model), " ", residual, count=1)
     # Literal terms remain mandatory even when interpretation fails. Keep units
     # with their numbers (256 GB) so they cannot match unrelated numeric fields.
-    attributes = ([] if model else
-                  re.findall(r"\d+(?:\.\d+)?\s*(?:gb|tb|litres?|liters?|l|inch|ton|star)\b|[^\s,?!]+", residual))
+    attributes = re.findall(
+        r"\d+(?:\.\d+)?\s*(?:gb|tb|litres?|liters?|l|inch|ton|star)\b|[^\s,?!]+", residual)
     return LexicalIntent(brands=brands, categories=sorted(categories), price_min=low,
                           price_max=high, model=model, attributes=attributes,
                           preferences=sorted(preferences)), text, corrections
@@ -915,6 +926,12 @@ class SmartSearch:
         intent, normalized, corrections, fallback, interpretation_source = self.interpret(interpretation_query, taxonomy, brand_match)
         interpretation_ms = round((time.monotonic() - interpretation_started) * 1000, 1)
         intent = intent.model_copy(deep=True)
+        if intent._category_status == "unsupported" and not selected:
+            # A free-text search must still reach the catalogue. Full product
+            # names and SKUs are often absent from the category vocabulary;
+            # literal post-filtering below prevents unrelated results while an
+            # exact SKU lookup can bypass semantic-window ranking entirely.
+            intent._category_status = "supported"
         if intent._category_status != "supported":
             resolution.update(status="clarification_required" if intent._category_status == "ambiguous" else "unavailable",
                               suggestedCategories=intent.categories)
@@ -991,6 +1008,45 @@ class SmartSearch:
             records = [r for m in matches if (r := source._record(m.id, m.metadata or {}, m.score))]
             if matches and not records:
                 raise SearchUnavailable("Catalogue records could not be validated")
+            # A customer may use a device family as context for a different
+            # product function ("iphone pencil", "laptop bag", "phone
+            # charger"). If that category contains no literal product match,
+            # retry across the catalogue using the remaining product words.
+            # An explicitly selected UI category remains strict.
+            literal_terms = [*intent.attributes, intent.model]
+            category_has_literal_match = any(all(
+                literal_match(term, record) for term in literal_terms if term
+            ) for record in records)
+            if (not selected and intent.categories and intent.attributes
+                    and not category_has_literal_match):
+                requested_categories = list(intent.categories)
+                relaxed_intent = intent.model_copy(deep=True)
+                relaxed_intent.categories = []
+                relaxed_query = semantic_retrieval_query(relaxed_intent, normalized)
+                relaxed_filters = {key: value for key, value in filters.items() if key != "category"}
+                if hasattr(source, "query_matches"):
+                    relaxed_matches = source.query_matches(relaxed_query, self.WINDOW, relaxed_filters)
+                else:
+                    relaxed_vector = source.model.encode(
+                        relaxed_query, normalize_embeddings=True,
+                    ).tolist()
+                    relaxed_matches = source.index.query(
+                        vector=relaxed_vector,
+                        namespace=source.settings.namespace,
+                        top_k=self.WINDOW,
+                        include_metadata=True,
+                        filter=relaxed_filters,
+                    ).matches
+                records = [r for m in relaxed_matches
+                           if (r := source._record(m.id, m.metadata or {}, m.score))]
+                if relaxed_matches and not records:
+                    raise SearchUnavailable("Catalogue records could not be validated")
+                intent.categories = []
+                filters = relaxed_filters
+                retrieval_query = relaxed_query
+                vector = relaxed_vector if not hasattr(source, "query_matches") else None
+                resolution.update(matchedCategories=[], relaxedCategories=requested_categories,
+                                  matchType="related_product")
             # Exact SKU retrieval does not depend on its semantic rank within the window.
             sku = intent.model or (normalized if not intent.categories and not intent.brands
                                   and re.fullmatch(r"[\w-]+", normalized) else "")
@@ -1023,7 +1079,9 @@ class SmartSearch:
             if intent.categories and record["category"] not in intent.categories:
                 continue
             unchanged_attributes = [a for a in intent.attributes if a not in category_attributes]
-            if not all(literal_match(a, record) for a in [*unchanged_attributes, intent.model] if a):
+            exact_sku = bool(sku and normalize(record.get("sku", "")) == normalize(sku))
+            if not exact_sku and not all(
+                    literal_match(a, record) for a in [*unchanged_attributes, intent.model] if a):
                 continue
             if all(literal_match(a, record) for a in category_attributes):
                 eligible.append(record)
