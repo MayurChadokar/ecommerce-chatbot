@@ -972,9 +972,7 @@ class SmartSearch:
             # Embed canonical intent after AI translation, not the original typo
             # or conversational filler. Filters and live budgets remain separate.
             retrieval_query = semantic_retrieval_query(intent, normalized)
-            vector = source.model.encode(retrieval_query, normalize_embeddings=True).tolist()
-            matches = source.index.query(vector=vector, namespace=source.settings.namespace,
-                                         top_k=self.WINDOW, include_metadata=True, filter=filters).matches
+            matches = source.query_matches(retrieval_query, self.WINDOW, filters)
             records = [r for m in matches if (r := source._record(m.id, m.metadata or {}, m.score))]
             if matches and not records:
                 raise SearchUnavailable("Catalogue records could not be validated")
@@ -983,8 +981,7 @@ class SmartSearch:
                                   and re.fullmatch(r"[\w-]+", normalized) else "")
             if sku:
                 exact_filter = {**filters, "sku": {"$eq": sku.upper()}}
-                exact = source.index.query(vector=vector, namespace=source.settings.namespace,
-                                           top_k=10, include_metadata=True, filter=exact_filter).matches
+                exact = source.query_matches(retrieval_query, 10, exact_filter)
                 records = [r for m in exact if (r := source._record(m.id, m.metadata or {}, m.score))] + records
         except Exception:
             raise SearchUnavailable("Product catalogue query failed") from None
@@ -1028,8 +1025,9 @@ class SmartSearch:
         stock_unknown = 0
         out_of_stock = 0
         verification_ms = 0.0
-        # Page the verified matches, not raw candidates: sold-out or over-budget
-        # products must not hide later available matches behind an empty page.
+        # Page live-verified matches. Smart Search deliberately retains sold-out
+        # products so customers can still find them with an unavailable label;
+        # web-hidden products and products outside a requested budget stay out.
         # Recheck the prefix for numbered pages; live prices/stock are not cached.
         while len(candidates) < len(eligible) and len(matched) < target:
             size = min(20, target - len(matched), len(eligible) - len(candidates))
@@ -1037,7 +1035,8 @@ class SmartSearch:
             candidates.extend(chunk)
             verification_started = time.monotonic()
             batch = self.verifier(chunk, top_k=size,
-                                  city=city, price_min=intent.price_min, price_max=intent.price_max)
+                                  city=city, price_min=intent.price_min, price_max=intent.price_max,
+                                  include_out_of_stock=True)
             verification_ms += (time.monotonic() - verification_started) * 1000
             unknown += batch.verification["price_unverified_count"]
             stock_unknown += batch.verification["stock_unverified_count"]
@@ -1053,7 +1052,8 @@ class SmartSearch:
         allow_alternatives = all(scope.get("_allowAlternatives", True) for scope in subtype_scopes)
         if not eligible and related_eligible and page == 1 and allow_alternatives:
             batch = self.verifier(related_eligible[:min(page_size, 6)], top_k=min(page_size, 6),
-                                  city=city, price_min=intent.price_min, price_max=intent.price_max)
+                                  city=city, price_min=intent.price_min, price_max=intent.price_max,
+                                  include_out_of_stock=True)
             alternatives = [card(r) for r in batch]
             alternative_verification = batch.verification
             resolution.update(status="alternatives" if alternatives else "no_matches",

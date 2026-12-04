@@ -95,7 +95,11 @@ def merge_live(record, detail, city):
     if price is not None:
         result.update(pricing_fields(detail))
         result.update(price=price, price_verified=True, price_source="live_api")
-    if result["price_verified"] and result["stock_verified"]:
+    if result["availability_status"] == "out_of_stock":
+        result["verification_message"] = f"Currently unavailable in {city}."
+        result.pop("catalogue_price", None)
+        result.pop("catalogue_fallback", None)
+    elif result["price_verified"] and result["stock_verified"]:
         result.pop("verification_message", None)
         result.pop("catalogue_price", None)
         result.pop("catalogue_fallback", None)
@@ -104,7 +108,8 @@ def merge_live(record, detail, city):
     return result
 
 
-def enrich(records, *, top_k, city, price_min=None, price_max=None, fetch=None):
+def enrich(records, *, top_k, city, price_min=None, price_max=None, fetch=None,
+           include_out_of_stock=False):
     if fetch is None:
         from tools.Product_details import fetch_live_details
         fetch = fetch_live_details
@@ -144,7 +149,8 @@ def enrich(records, *, top_k, city, price_min=None, price_max=None, fetch=None):
         merged = [merge_live(record, details.get(i), city) for i, record in enumerate(candidates)]
         unknown_price = sum(not r["price_verified"] for r in merged)
         unknown_stock = sum(not r["stock_verified"] for r in merged)
-        filtered = [r for r in merged if r["availability_status"] != "out_of_stock"
+        filtered = [r for r in merged
+                    if (include_out_of_stock or r["availability_status"] != "out_of_stock")
                     and not (r.get("web_display_verified") and not r.get("web_display"))
                     and (not budget or budget_match(r))]
         if (len(filtered) >= top_k or unknown_price or unknown_stock
