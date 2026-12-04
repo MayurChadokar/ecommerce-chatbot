@@ -972,7 +972,22 @@ class SmartSearch:
             # Embed canonical intent after AI translation, not the original typo
             # or conversational filler. Filters and live budgets remain separate.
             retrieval_query = semantic_retrieval_query(intent, normalized)
-            matches = source.query_matches(retrieval_query, self.WINDOW, filters)
+            if hasattr(source, "query_matches"):
+                matches = source.query_matches(retrieval_query, self.WINDOW, filters)
+            else:
+                # Compatibility with workers running the older catalogue tool.
+                # This lets Smart Search and enrichment deploy independently
+                # without turning a rolling/partial deployment into HTTP 503s.
+                vector = source.model.encode(
+                    retrieval_query, normalize_embeddings=True,
+                ).tolist()
+                matches = source.index.query(
+                    vector=vector,
+                    namespace=source.settings.namespace,
+                    top_k=self.WINDOW,
+                    include_metadata=True,
+                    filter=filters,
+                ).matches
             records = [r for m in matches if (r := source._record(m.id, m.metadata or {}, m.score))]
             if matches and not records:
                 raise SearchUnavailable("Catalogue records could not be validated")
@@ -981,7 +996,16 @@ class SmartSearch:
                                   and re.fullmatch(r"[\w-]+", normalized) else "")
             if sku:
                 exact_filter = {**filters, "sku": {"$eq": sku.upper()}}
-                exact = source.query_matches(retrieval_query, 10, exact_filter)
+                if hasattr(source, "query_matches"):
+                    exact = source.query_matches(retrieval_query, 10, exact_filter)
+                else:
+                    exact = source.index.query(
+                        vector=vector,
+                        namespace=source.settings.namespace,
+                        top_k=10,
+                        include_metadata=True,
+                        filter=exact_filter,
+                    ).matches
                 records = [r for m in exact if (r := source._record(m.id, m.metadata or {}, m.score))] + records
         except Exception:
             raise SearchUnavailable("Product catalogue query failed") from None
