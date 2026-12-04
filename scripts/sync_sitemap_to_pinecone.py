@@ -7,6 +7,7 @@ vectors or changes ``.env``/the active namespace.
 """
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 import json
 import math
@@ -21,7 +22,7 @@ import xml.etree.ElementTree as ET
 from dotenv import load_dotenv
 import requests
 
-from product_index import EMBEDDING_DIMENSION, EMBEDDING_MODEL, IndexSettings, connect_index, product_url
+from product_index import EMBEDDING_DIMENSION, EMBEDDING_MODEL, IndexSettings, connect_index, product_image_url, product_url
 from product_pricing import pricing_metadata
 
 
@@ -51,14 +52,21 @@ def sitemap_products(xml_text):
     return products
 
 
-def missing_ids(index, namespace, product_ids, batch_size=100, timeout=20, progress=None):
+def missing_ids(index, namespace, product_ids, batch_size=100, timeout=20, progress=None,
+                document_schema=False):
     """Fetch IDs in bounded batches and return IDs absent from Pinecone."""
     missing = []
     ordered = sorted(product_ids, key=int)
     for start in range(0, len(ordered), batch_size):
         batch = ordered[start:start + batch_size]
-        response = index.fetch(ids=batch, namespace=namespace, timeout=timeout)
-        present = set((getattr(response, "vectors", None) or {}).keys())
+        if document_schema:
+            response = index.documents.fetch(
+                ids=batch, namespace=namespace, timeout=timeout,
+            )
+            present = set((getattr(response, "documents", None) or {}).keys())
+        else:
+            response = index.fetch(ids=batch, namespace=namespace, timeout=timeout)
+            present = set((getattr(response, "vectors", None) or {}).keys())
         missing.extend(pid for pid in batch if pid not in present)
         if progress:
             progress(min(start + batch_size, len(ordered)), len(ordered))
@@ -69,23 +77,15 @@ def _clean(value, limit):
     return re.sub(r"\s+", " ", str(value or "")).strip()[:limit]
 
 
-def _image(value):
-    if isinstance(value, list):
-        value = value[0] if value else ""
-    if isinstance(value, str) and value.startswith("["):
-        try:
-            parsed = json.loads(value)
-            value = parsed[0] if isinstance(parsed, list) and parsed else ""
-        except ValueError:
-            value = ""
-    value = str(value or "").strip()
-    return value if value.startswith("https://") else ""
-
-
 def detail_record(pid, sitemap_entry, detail):
     """Validate a live detail response and produce runtime-compatible metadata."""
     if not isinstance(detail, dict) or str(detail.get("product_id")) != str(pid):
         raise ValueError("Product detail ID mismatch")
+    raw_web_display = detail.get("web_display")
+    if raw_web_display is None:
+        raise ValueError("Live API did not verify website visibility")
+    if str(raw_web_display).strip().casefold() not in {"yes", "true", "1"}:
+        raise ValueError("Product is not enabled for website display")
     name = _clean(detail.get("product_name"), 300)
     price = detail.get("product_mrp")
     try:
@@ -114,7 +114,8 @@ def detail_record(pid, sitemap_entry, detail):
         "product_id": str(pid), "product_name": name, "brand": brand,
         "category": category, "price": price, "price_field": "product_mrp",
         "sku": _clean(detail.get("product_sku"), 150), "url": sitemap_entry["url"],
-        "product_url": canonical, "image_url": _image(detail.get("product_image")),
+        "product_url": canonical,
+        "image_url": product_image_url(detail.get("product_image"), detail.get("product_images_350")),
         "text": text, "features": specs[:8], "status": "Active",
         "web_display": "YES", "instock": detail.get("instock") or "Unknown",
         # Keep the active namespace/runtime contract while recording the true
@@ -155,6 +156,18 @@ def write_report(path, report):
 def run(args):
     config = IndexSettings.from_env()
     index, _ = connect_index(config)
+    from pinecone import Pinecone
+    description = Pinecone(api_key=config.api_key, timeout=15).describe_index(config.name)
+    description_data = description.to_dict() if hasattr(description, "to_dict") else {}
+    schema_fields = (description_data.get("schema") or {}).get("fields") or {}
+    document_schema = bool(schema_fields)
+    if document_schema:
+        chunk_field = schema_fields.get("chunk_text") or {}
+        embed = chunk_field.get("embed") or {}
+        if not embed:
+            raise ValueError("Document index schema must embed the chunk_text field")
+        if embed.get("dimension") != EMBEDDING_DIMENSION or embed.get("metric") != "cosine":
+            raise ValueError("Document index chunk_text embedding must be 384-dimensional cosine")
     response = requests.get(args.sitemap, timeout=(3, args.timeout))
     response.raise_for_status()
     catalogue = sitemap_products(response.text)
@@ -162,12 +175,23 @@ def run(args):
         index, config.namespace, catalogue,
         batch_size=args.fetch_batch_size, timeout=args.timeout,
         progress=lambda done, total: print(f"Compared {done}/{total} sitemap IDs", flush=True),
+        document_schema=document_schema,
     )
-    selected = missing[:args.max_products] if args.max_products else missing
+    excluded = set(args.exclude_product_id)
+    url_filter = args.url_contains.casefold().strip()
+    eligible_missing = [
+        pid for pid in missing
+        if pid not in excluded
+        and (not url_filter or url_filter in catalogue[pid]["url"].casefold())
+    ]
+    selected = eligible_missing[:args.max_products] if args.max_products else eligible_missing
     report = {
         "checked_at": datetime.now(timezone.utc).isoformat(),
         "namespace": config.namespace, "sitemap_products": len(catalogue),
+        "index_api": "documents" if document_schema else "vectors",
         "missing_products": len(missing), "selected_products": len(selected),
+        "excluded_products": sorted(excluded, key=int),
+        "url_contains": args.url_contains,
         "applied": False, "upserted": 0, "skipped": [],
     }
     if not args.apply and not args.prepare_only:
@@ -184,31 +208,68 @@ def run(args):
         write_report(args.report, report)
         print(json.dumps(report, indent=2))
         return
-    from sentence_transformers import SentenceTransformer
-    model = SentenceTransformer(EMBEDDING_MODEL, local_files_only=args.offline)
-    if model.get_sentence_embedding_dimension() != EMBEDDING_DIMENSION:
-        raise ValueError("Unexpected embedding model dimension")
-    session = requests.Session()
+    model = None
+    if not document_schema:
+        from sentence_transformers import SentenceTransformer
+        model = SentenceTransformer(EMBEDDING_MODEL, local_files_only=args.offline)
+        dimension = (model.get_embedding_dimension() if hasattr(model, "get_embedding_dimension")
+                     else model.get_sentence_embedding_dimension())
+        if dimension != EMBEDDING_DIMENSION:
+            raise ValueError("Unexpected embedding model dimension")
     records = []
-    for number, pid in enumerate(selected, 1):
+
+    def load_record(pid):
+        # A Session is intentionally scoped to one worker call. requests.Session
+        # is not guaranteed to be thread-safe, and product detail responses are
+        # small enough that correctness is more important than connection reuse.
         try:
-            detail = fetch_detail(session, token, pid, args.timeout)
-            records.append(detail_record(pid, catalogue[pid], detail))
+            with requests.Session() as session:
+                detail = fetch_detail(session, token, pid, args.timeout)
+            return detail_record(pid, catalogue[pid], detail), None
         except (requests.RequestException, ValueError) as error:
-            report["skipped"].append({"product_id": pid, "reason": type(error).__name__})
-        if args.delay:
-            time.sleep(args.delay)
-        print(f"Fetched {number}/{len(selected)}", flush=True)
+            return None, type(error).__name__
+
+    if args.fetch_workers == 1:
+        fetched = map(load_record, selected)
+    else:
+        pool = ThreadPoolExecutor(max_workers=args.fetch_workers)
+        fetched = pool.map(load_record, selected)
+    try:
+        for number, (pid, result) in enumerate(zip(selected, fetched), 1):
+            record, error_name = result
+            if record is not None:
+                records.append(record)
+            else:
+                report["skipped"].append({"product_id": pid, "reason": error_name})
+            if args.delay:
+                time.sleep(args.delay)
+            print(f"Fetched {number}/{len(selected)}", flush=True)
+    finally:
+        if args.fetch_workers != 1:
+            pool.shutdown(wait=True, cancel_futures=True)
     prepared = []
     for start in range(0, len(records), args.batch_size):
         batch = records[start:start + args.batch_size]
-        vectors = model.encode([r["metadata"]["text"] for r in batch], batch_size=args.batch_size,
-                               normalize_embeddings=True, show_progress_bar=False)
-        payload = [{**record, "values": vector.tolist()} for record, vector in zip(batch, vectors)]
+        if document_schema:
+            payload = []
+            for record in batch:
+                metadata = dict(record["metadata"])
+                text = metadata.pop("text")
+                payload.append({
+                    "_id": record["id"], "chunk_text": text,
+                    "title": metadata.get("product_name", ""), **metadata,
+                })
+        else:
+            vectors = model.encode([r["metadata"]["text"] for r in batch], batch_size=args.batch_size,
+                                   normalize_embeddings=True, show_progress_bar=False)
+            payload = [{**record, "values": vector.tolist()} for record, vector in zip(batch, vectors)]
         if args.prepare_only:
             prepared.extend(payload)
             continue
-        index.upsert(vectors=payload, namespace=config.namespace)
+        if document_schema:
+            index.documents.upsert(documents=payload, namespace=config.namespace, timeout=args.timeout)
+        else:
+            index.upsert(vectors=payload, namespace=config.namespace)
         report["upserted"] += len(payload)
         print(f"Upserted {report['upserted']}/{len(records)}", flush=True)
     if args.prepare_only:
@@ -237,16 +298,27 @@ def main():
                         default=ROOT / "artifacts/product-index/sitemap-vectors.jsonl")
     parser.add_argument("--offline", action="store_true", help="Use only the locally cached embedding model")
     parser.add_argument("--max-products", type=int, default=0, help="Limit this run; 0 means all missing products")
+    parser.add_argument("--exclude-product-id", action="append", default=[],
+                        help="Skip a known ineligible product ID; may be repeated")
+    parser.add_argument("--url-contains", default="",
+                        help="Only select missing products whose sitemap URL contains this literal text")
     parser.add_argument("--batch-size", type=int, default=32)
     parser.add_argument("--fetch-batch-size", type=int, default=100,
                         help="Pinecone IDs per read-only fetch request")
     parser.add_argument("--timeout", type=float, default=15)
     parser.add_argument("--delay", type=float, default=0.05, help="Delay between detail requests")
+    parser.add_argument("--fetch-workers", type=int, default=1,
+                        help="Concurrent product-detail requests (1-8; default 1)")
     args = parser.parse_args()
+    if any(not re.fullmatch(r"[1-9]\d*", pid) for pid in args.exclude_product_id):
+        parser.error("exclude-product-id values must be positive integer IDs")
+    if len(args.url_contains) > 150:
+        parser.error("url-contains must be at most 150 characters")
     if args.apply and args.prepare_only:
         parser.error("Choose either --apply or --prepare-only")
     if (not 1 <= args.batch_size <= 64 or not 1 <= args.fetch_batch_size <= 200
-            or args.max_products < 0 or not 1 <= args.timeout <= 60 or not 0 <= args.delay <= 5):
+            or args.max_products < 0 or not 1 <= args.timeout <= 60 or not 0 <= args.delay <= 5
+            or not 1 <= args.fetch_workers <= 8):
         parser.error("Invalid batch-size, max-products, timeout, or delay")
     try:
         run(args)

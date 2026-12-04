@@ -9,7 +9,7 @@ from pydantic import BaseModel, Field
 from langchain_core.tools import tool
 
 from product_availability import availability_fields
-from product_index import product_url
+from product_index import product_image_url, product_url
 from product_pricing import pricing_fields
 
 
@@ -58,8 +58,7 @@ def fetch_live_details(product_id: int, city: str = "INDORE") -> Dict[str, Any]:
             return unavailable
         if str(detail.get("product_id")) != str(product_id):
             return unavailable
-        images = detail.get("product_image")
-        image = (images[0] if images else "") if isinstance(images, list) else (images or "")
+        image = product_image_url(detail.get("product_image"), detail.get("product_images_350"))
         raw_web_display = detail.get("web_display")
         web_display_verified = raw_web_display is not None
         web_display = (str(raw_web_display).strip().casefold() in {"yes", "true", "1"}

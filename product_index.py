@@ -1,6 +1,7 @@
 """Shared, non-secret configuration and URL handling for product indexing."""
 
 import os
+import json
 from dataclasses import dataclass
 from urllib.parse import quote, urlsplit
 
@@ -33,6 +34,22 @@ class IndexSettings:
             raise ValueError("PINECONE_HOST must be a Pinecone HTTPS index host")
         return cls(values["PINECONE_API_KEY"], values["PINECONE_INDEX_NAME"],
                    "https://" + parsed.hostname, values["PINECONE_NAMESPACE"])
+
+
+def product_image_url(*fields):
+    """Choose the first usable HTTPS image from the detail API's galleries."""
+    for field in fields:
+        if isinstance(field, str) and field.lstrip().startswith("["):
+            try:
+                field = json.loads(field)
+            except ValueError:
+                continue
+        for value in field if isinstance(field, list) else [field]:
+            if isinstance(value, str):
+                url = value.strip()
+                if url.startswith("https://") and "no-product-image" not in url.casefold():
+                    return url
+    return ""
 
 
 def product_url(slug, product_id):

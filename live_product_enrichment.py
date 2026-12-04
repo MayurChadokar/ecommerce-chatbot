@@ -8,7 +8,7 @@ import threading
 import time
 
 from product_availability import availability_fields
-from product_index import product_url
+from product_index import product_image_url, product_url
 from product_pricing import price_number, pricing_fields
 
 
@@ -83,6 +83,9 @@ def merge_live(record, detail, city):
     if detail.get("stock_city") != city:
         return result
     result.update(source="live_api", checked_at=detail.get("checked_at") or datetime.now(timezone.utc).isoformat())
+    live_image = product_image_url(detail.get("product_image"))
+    if live_image:
+        result["image_url"] = live_image
     if detail.get("web_display_verified"):
         result.update(web_display=bool(detail.get("web_display")),
                       web_display_verified=True, web_display_source="live_api")
