@@ -95,6 +95,13 @@ STOP = set("a an the me mujhe chahiye chaiye dikhao dikha show find search for w
 # Request verbs must not become literal product filters during AI fallback.
 STOP |= {"batao", "btao", "बताओ"}
 PREFERENCES = {"gaming", "office", "study", "student", "travel"}
+CAMERA_PREFERENCE = re.compile(r"\b(?:good|great|best|excellent|high[ -]quality)\s+camera\b")
+PHONE_QUERY = re.compile(r"\b(?:smart\s*phones?|phones?|mobiles?|iphones?|android)\b")
+ENERGY_PREFERENCE = re.compile(r"\benergy[ -]+efficien(?:t|cy)\b")
+ENERGY_STARS = re.compile(
+    r"(?<![\d.])([1-5])\s*[- ]?\s*stars?\b|"
+    r"\b(?:star|energy(?:\s+efficiency)?|bee)\s+rating\s*[:=]?\s*([1-5])\b(?!\.\d)"
+)
 AMOUNT = r"(?:\d[\d,]*(?:\.\d+)?)\s*(?:lakh|lac|hazar|hazaar|thousand|हजार|हज़ार|लाख|k)?"
 _pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="smart-interpret")
 _slots = threading.BoundedSemaphore(4)
@@ -197,6 +204,16 @@ def deterministic(query, taxonomy):
             else:
                 low = max(low or 0, values[0])
         remaining = re.sub(pattern, lambda match: match[0] if technical(match) else " ", remaining)
+    # Keep subjective shopping goals in the embedding and ranking, even when
+    # AI interpretation fails. Consume the whole phrase before category matching
+    # so the camera on a phone cannot be interpreted as a second product type.
+    preferences = set()
+    for label, pattern in (("camera", CAMERA_PREFERENCE), ("energy efficiency", ENERGY_PREFERENCE)):
+        if label == "camera" and not PHONE_QUERY.search(remaining):
+            continue
+        remaining, matches = pattern.subn(" ", remaining)
+        if matches:
+            preferences.add(label)
     brands = []
     for brand in sorted(taxonomy["brands"], key=len, reverse=True):
         if re.search(phrase_pattern(normalize(brand)), remaining):
@@ -235,7 +252,7 @@ def deterministic(query, taxonomy):
             categories = list(categories)
             corrections.append({"from": unresolved_type, "to": corrected_type})
             remaining = " "
-    preferences = [p for p in PREFERENCES if re.search(phrase_pattern(p), remaining)]
+    preferences.update(p for p in PREFERENCES if re.search(phrase_pattern(p), remaining))
     words = [w for w in remaining.split() if w not in STOP and w not in preferences]
     residual = " ".join(words).strip(" ?!.,")
     # Product titles commonly contain a punctuated catalogue code (MU8F2HN/A,
@@ -353,6 +370,9 @@ def interpretation_prompt(query, taxonomy, unresolved, brand_match):
         "Amounts are INR: k/hazar/thousand=1000, lakh=100000; missing limits are null. "
         "Attributes are short factual English phrases; unknown constraints remain literal attributes. "
         "Canonicalize preferences into concise English use cases without invented specifications. "
+        "A phone with a good or great camera has the preference camera. An energy-efficient appliance has "
+        "the preference energy efficiency. Do not turn these goals into requirements like megapixels, "
+        "compressor technology or star ratings unless the query explicitly states those specifications. "
         "Before creating an attribute, check whether a descriptive property selects a catalogue subtype: "
         "if so choose that subtype and resolve the descriptive phrase as category. "
         "Do not leave understood Hindi/Hinglish descriptions as literal attributes that cannot match English products. "
@@ -741,6 +761,18 @@ def product_prefix_match(term, record):
     return any(word.startswith(parts[0]) for word in product_words)
 
 
+def preference_score(preference, record):
+    if preference == "energy efficiency":
+        evidence = normalize(f"{record['product_name']} | {record.get('features') or ''}")
+        rating = max((int(stars or value) for stars, value in ENERGY_STARS.findall(evidence)), default=0)
+        return rating or int(bool(ENERGY_PREFERENCE.search(evidence)))
+    if preference == "camera" and record.get("category") in {"Android Smartphone", "iPhone Mobile"}:
+        evidence = {"features": [record.get("features"), record.get("description")]}
+        stabilized = literal_match("ois", evidence) or literal_match("optical image stabilization", evidence)
+        return 2 if stabilized else int(literal_match("camera", evidence))
+    return int(literal_match(preference, record))
+
+
 def semantic_retrieval_query(intent, normalized_query):
     """Build embedding text only from the grounded interpretation."""
     parts = [*intent.brands, *intent.categories, intent.model,
@@ -866,15 +898,23 @@ class SmartSearch:
         return base, corrections, fallback, "keyword"
 
     def vocabulary(self):
-        if self.taxonomy is None:
-            path = Path(os.getenv("SMART_SEARCH_TAXONOMY_PATH", str(Path(__file__).with_name("smart_search_taxonomy.json"))))
+        namespace = self.catalogue.settings.namespace
+        taxonomy = self.taxonomy
+        if taxonomy is None:
+            configured_path = os.getenv("SMART_SEARCH_TAXONOMY_PATH")
+            path = Path(configured_path) if configured_path else Path(__file__).with_name("smart_search_taxonomy.json")
+            if not configured_path and re.fullmatch(r"[A-Za-z0-9_-]+", namespace):
+                namespaced = path.with_name(f"{path.stem}.{namespace}{path.suffix}")
+                if namespaced.is_file():
+                    path = namespaced
             try:
-                self.taxonomy = json.loads(path.read_text(encoding="utf-8"))
+                taxonomy = json.loads(path.read_text(encoding="utf-8"))
             except (OSError, ValueError):
                 raise SearchUnavailable("Search vocabulary unavailable") from None
-        if self.taxonomy.get("namespace") != self.catalogue.settings.namespace:
+        if not isinstance(taxonomy, dict) or taxonomy.get("namespace") != namespace:
             raise SearchUnavailable("Search vocabulary does not match the catalogue namespace")
-        return self.taxonomy
+        self.taxonomy = taxonomy
+        return taxonomy
 
     def _empty_result(self, query, page, page_size, city, category, intent, taxonomy,
                       resolution, message, fallback=None, interpretation_source="keyword", corrections=None):
@@ -1035,27 +1075,26 @@ class SmartSearch:
             filters["brand"] = {"$in": applied_brands}
         if intent.categories:
             filters["category"] = {"$in": intent.categories}
+        budget_filter = {operator: price for operator, price in
+                         (("$gte", intent.price_min), ("$lte", intent.price_max)) if price is not None}
         catalogue_started = time.monotonic()
         try:
             # Embed canonical intent after AI translation, not the original typo
             # or conversational filler. Filters and live budgets remain separate.
             retrieval_query = semantic_retrieval_query(intent, normalized)
-            if hasattr(source, "query_matches"):
-                matches = source.query_matches(retrieval_query, self.WINDOW, filters)
-            else:
-                # Compatibility with workers running the older catalogue tool.
-                # This lets Smart Search and enrichment deploy independently
-                # without turning a rolling/partial deployment into HTTP 503s.
-                vector = source.model.encode(
-                    retrieval_query, normalize_embeddings=True,
-                ).tolist()
-                matches = source.index.query(
-                    vector=vector,
-                    namespace=source.settings.namespace,
-                    top_k=self.WINDOW,
-                    include_metadata=True,
-                    filter=filters,
+            vectors = {}
+
+            def query_catalogue(query_text, limit, metadata_filter):
+                if hasattr(source, "query_matches"):
+                    return source.query_matches(query_text, limit, metadata_filter)
+                if query_text not in vectors:
+                    vectors[query_text] = source.model.encode(query_text, normalize_embeddings=True).tolist()
+                return source.index.query(
+                    vector=vectors[query_text], namespace=source.settings.namespace,
+                    top_k=limit, include_metadata=True, filter=metadata_filter,
                 ).matches
+
+            matches = query_catalogue(retrieval_query, self.WINDOW, filters)
             records = [r for m in matches if (r := source._record(m.id, m.metadata or {}, m.score))]
             if matches and not records:
                 raise SearchUnavailable("Catalogue records could not be validated")
@@ -1075,44 +1114,31 @@ class SmartSearch:
                 relaxed_intent.categories = []
                 relaxed_query = semantic_retrieval_query(relaxed_intent, normalized)
                 relaxed_filters = {key: value for key, value in filters.items() if key != "category"}
-                if hasattr(source, "query_matches"):
-                    relaxed_matches = source.query_matches(relaxed_query, self.WINDOW, relaxed_filters)
-                else:
-                    relaxed_vector = source.model.encode(
-                        relaxed_query, normalize_embeddings=True,
-                    ).tolist()
-                    relaxed_matches = source.index.query(
-                        vector=relaxed_vector,
-                        namespace=source.settings.namespace,
-                        top_k=self.WINDOW,
-                        include_metadata=True,
-                        filter=relaxed_filters,
-                    ).matches
-                records = [r for m in relaxed_matches
+                matches = query_catalogue(relaxed_query, self.WINDOW, relaxed_filters)
+                records = [r for m in matches
                            if (r := source._record(m.id, m.metadata or {}, m.score))]
-                if relaxed_matches and not records:
+                if matches and not records:
                     raise SearchUnavailable("Catalogue records could not be validated")
                 intent.categories = []
                 filters = relaxed_filters
                 retrieval_query = relaxed_query
-                vector = relaxed_vector if not hasattr(source, "query_matches") else None
                 resolution.update(matchedCategories=[], relaxedCategories=requested_categories,
                                   matchType="related_product")
+            if budget_filter and len(matches) >= self.WINDOW:
+                # Recover likely budget candidates outside the semantic window.
+                # Retain the unfiltered query for products that have changed price.
+                try:
+                    shortlist = query_catalogue(retrieval_query, min(24, self.WINDOW),
+                                                {**filters, "price": budget_filter})
+                    records.extend(r for m in shortlist if (r := source._record(m.id, m.metadata or {}, m.score)))
+                except Exception as error:
+                    logger.warning("Smart Search budget shortlist failed (%s)", type(error).__name__)
             # Exact SKU retrieval does not depend on its semantic rank within the window.
             sku = intent.model or (normalized if not intent.categories and not intent.brands
                                   and re.fullmatch(r"[\w-]+", normalized) else "")
             if sku:
                 exact_filter = {**filters, "sku": {"$eq": sku.upper()}}
-                if hasattr(source, "query_matches"):
-                    exact = source.query_matches(retrieval_query, 10, exact_filter)
-                else:
-                    exact = source.index.query(
-                        vector=vector,
-                        namespace=source.settings.namespace,
-                        top_k=10,
-                        include_metadata=True,
-                        filter=exact_filter,
-                    ).matches
+                exact = query_catalogue(retrieval_query, 10, exact_filter)
                 records = [r for m in exact if (r := source._record(m.id, m.metadata or {}, m.score))] + records
         except Exception:
             raise SearchUnavailable("Product catalogue query failed") from None
@@ -1147,7 +1173,7 @@ class SmartSearch:
                              (intent.price_max is None or snapshot_price <= intent.price_max))
             return (not (sku and normalize(record["sku"]) == normalize(sku)), not likely_budget,
                     bool(intent.brands and record["brand"] not in intent.brands),
-                    -sum(literal_match(p, record) for p in intent.preferences))
+                    -sum(preference_score(p, record) for p in intent.preferences))
         eligible.sort(key=rank)
         related_eligible.sort(key=rank)
         eligible = eligible[:self.WINDOW]
@@ -1155,6 +1181,7 @@ class SmartSearch:
         target = start + page_size
         candidates = []
         matched = []
+        has_budget = bool(budget_filter)
         unknown = 0
         stock_unknown = 0
         out_of_stock = 0
@@ -1164,7 +1191,8 @@ class SmartSearch:
         # web-hidden products and products outside a requested budget stay out.
         # Recheck the prefix for numbered pages; live prices/stock are not cached.
         while len(candidates) < len(eligible) and len(matched) < target:
-            size = min(20, target - len(matched), len(eligible) - len(candidates))
+            batch_limit = 20 if has_budget else target - len(matched)
+            size = min(20, batch_limit, len(eligible) - len(candidates))
             chunk = eligible[len(candidates):len(candidates) + size]
             candidates.extend(chunk)
             verification_started = time.monotonic()
@@ -1175,7 +1203,7 @@ class SmartSearch:
             unknown += batch.verification["price_unverified_count"]
             stock_unknown += batch.verification["stock_unverified_count"]
             out_of_stock += batch.verification.get("out_of_stock_count", 0)
-            matched.extend(batch)
+            matched.extend(record for record in batch if not has_budget or record.get("price_verified"))
         verified = matched[start:target]
         if candidates and unknown == len(candidates) and not matched:
             raise SearchUnavailable("Current product prices unavailable; try again later")
@@ -1188,7 +1216,7 @@ class SmartSearch:
             batch = self.verifier(related_eligible[:min(page_size, 6)], top_k=min(page_size, 6),
                                   city=city, price_min=intent.price_min, price_max=intent.price_max,
                                   include_out_of_stock=True)
-            alternatives = [card(r) for r in batch]
+            alternatives = [card(r) for r in batch if not has_budget or r.get("price_verified")]
             alternative_verification = batch.verification
             resolution.update(status="alternatives" if alternatives else "no_matches",
                               relaxedAttributes=sorted(category_attributes))
@@ -1211,9 +1239,11 @@ class SmartSearch:
                 if out_of_stock and not matched else
                 "No products matching all your requirements were found in the searched catalogue window."
             )
+        elif all(record.get("availability_status") == "out_of_stock" for record in verified):
+            category_notice = f"The matching products on this page are currently out of stock in {city}."
         elif requested_category and resolution["matchType"] in {"family", "equivalent", "semantic", "attribute"}:
             category_notice = f"Interpreted '{requested_category}' within the matching catalogue categories."
-        more = len(candidates) < len(eligible)
+        more = len(matched) > target or len(candidates) < len(eligible)
         def match_reason(record):
             reasons = []
             if record.get("brand") in applied_brands:
