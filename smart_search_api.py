@@ -40,8 +40,8 @@ def product_search_blueprint(service):
         body = request.get_json(silent=True)
         if not isinstance(body, dict):
             return jsonify(status="error", error="A JSON object is required"), 400
-        if set(body) - {"query", "page", "pageSize", "city", "brandMatch", "category"}:
-            return jsonify(status="error", error="Supported fields: query, page, pageSize, city, brandMatch, category"), 400
+        if set(body) - {"query", "page", "pageSize", "city", "brandMatch", "category", "candidateOffset"}:
+            return jsonify(status="error", error="Supported fields: query, page, pageSize, city, brandMatch, category, candidateOffset"), 400
         category = body.get("category", "all")
         if not isinstance(category, str) or not 1 <= len(category.strip()) <= 100:
             return jsonify(status="error", error="category must contain 1 to 100 characters"), 400
@@ -58,8 +58,15 @@ def product_search_blueprint(service):
             return jsonify(status="error", error="page must be 1..200 and pageSize must be 1..48"), 400
         if not isinstance(city, str) or not 1 <= len(city.strip()) <= 100:
             return jsonify(status="error", error="city must contain 1 to 100 characters"), 400
+        options = {}
+        if "candidateOffset" in body:
+            offset = body["candidateOffset"]
+            if type(offset) is not int or not 0 <= offset < SmartSearch.WINDOW or (page == 1 and offset != 0):
+                return jsonify(status="error", error="Invalid candidateOffset for this page"), 400
+            options["candidate_offset"] = offset
         try:
-            data = service.search(query.strip(), page, size, city.strip().upper(), brand_match=brand_match, category=category.strip())
+            data = service.search(query.strip(), page, size, city.strip().upper(), brand_match=brand_match,
+                                  category=category.strip(), **options)
             response = jsonify(status="success", data=data)
             response.headers["Cache-Control"] = "no-store"
             return response

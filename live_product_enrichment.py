@@ -112,7 +112,7 @@ def merge_live(record, detail, city):
 
 
 def enrich(records, *, top_k, city, price_min=None, price_max=None, fetch=None,
-           include_out_of_stock=False):
+           include_out_of_stock=False, request_deadline=None):
     if fetch is None:
         from tools.Product_details import fetch_live_details
         fetch = fetch_live_details
@@ -127,6 +127,8 @@ def enrich(records, *, top_k, city, price_min=None, price_max=None, fetch=None,
         return price is not None and (price_min is None or price >= price_min) and (price_max is None or price <= price_max)
 
     deadline = time.monotonic() + deadline_seconds()
+    if request_deadline is not None:
+        deadline = min(deadline, request_deadline)
     batch_start = 0
     while True:
         pending = {}
