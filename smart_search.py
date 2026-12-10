@@ -874,6 +874,39 @@ def discovery_intent(query, lexical):
     return lexical.model_copy(update={"attributes": [], "preferences": uses})
 
 
+def category_options(query, records, categories, brands, intent, required_terms):
+    """Find related choices within the original category after a lexical fallback."""
+    # Keep exclusions out of the positive-only fallback. "Mujhe na ek ..."
+    # introduces a request; "Samsung na dikhana" excludes a product.
+    statement = re.sub(r"^\s*(?:mujhe|mujhko|mujko)\s+na\s+(?=(?:ek|koi)\b)", "", normalize(query))
+    if exact_requested(query) or re.search(
+            r"\b(?:not|no|without|except|exclude|excluding|bina|nahi|nahin|mat|na)\b", statement):
+        return [], []
+
+    scoped = {r["product_id"]: r for r in records
+              if r["category"] in categories and (not brands or r["brand"] in brands)}
+    if not scoped:
+        return [], []
+
+    # Retain every term supported by a candidate, along with explicit technical
+    # terms, even if none of the candidates currently have that specification.
+    required = set(required_terms)
+    if intent.model:
+        required.add(intent.model)
+    unconfirmed = []
+    for term in intent.attributes:
+        if (term in required or re.search(r"\d", term)
+                or set(tokens(term)) & (COLORS | HARD_SPEC_WORDS)
+                or any(literal_match(term, r) for r in scoped.values())):
+            required.add(term)
+        else:
+            unconfirmed.append(term)
+    if not unconfirmed:
+        return [], []
+    options = [r for r in scoped.values() if all(literal_match(term, r) for term in required)]
+    return options, unconfirmed
+
+
 def mix_categories(records):
     """Preserve ranking within each category while spreading the first page across them."""
     groups = {}
@@ -894,7 +927,8 @@ def card(record):
 
 class SmartSearch:
     WINDOW = 200
-    RESPONSE_SECONDS = 45
+    RESPONSE_SECONDS = 18
+    PREVIEW_SIZE = 6
     SLOW_PAGE_SIZE = 10
 
     def __init__(self, catalogue, ai_client, taxonomy=None, verifier=enrich):
@@ -1066,6 +1100,7 @@ class SmartSearch:
                *, candidate_offset=None):
         search_started = time.monotonic()
         deadline = None if candidate_offset is None else search_started + self.RESPONSE_SECONDS
+        preview = page == 1 and candidate_offset == 0 and page_size <= self.PREVIEW_SIZE
         verification_options = {} if deadline is None else {"request_deadline": deadline}
         source = self.catalogue
         if not source.is_available:
@@ -1225,6 +1260,10 @@ class SmartSearch:
 
             matches = query_catalogue(retrieval_query, self.WINDOW, filters)
             records = [r for m in matches if (r := source._record(m.id, m.metadata or {}, m.score))]
+            # Keep the first ranked category window. The accessory retry below
+            # can replace both records and intent.categories.
+            original_categories = tuple(intent.categories)
+            original_records = records
             if matches and not records:
                 raise SearchUnavailable("Catalogue records could not be validated")
             if discovery is not None and not selected and len(matches) >= self.WINDOW:
@@ -1358,7 +1397,10 @@ class SmartSearch:
         while len(candidates) < len(eligible) and len(matched) < target:
             if deadline is not None and time.monotonic() >= deadline:
                 break
-            batch_limit = 20 if has_budget else target - len(matched)
+            batch_limit = target - len(matched)
+            if has_budget:
+                # The preview fits in one default live-verification worker wave.
+                batch_limit = 2 * self.PREVIEW_SIZE if preview else 20
             size = min(20, batch_limit, len(eligible) - len(candidates))
             chunk = eligible[len(candidates):len(candidates) + size]
             candidates.extend(chunk)
@@ -1370,9 +1412,14 @@ class SmartSearch:
             unknown += batch.verification["price_unverified_count"]
             stock_unknown += batch.verification["stock_unverified_count"]
             out_of_stock += batch.verification.get("out_of_stock_count", 0)
-            matched.extend(record for record in batch if not has_budget or record.get("price_verified"))
+            matched.extend(record for record in batch if not (has_budget or preview) or record.get("price_verified"))
+            if preview and matched:
+                # Paint the verified prefix now. The cursor resumes at the first
+                # undisplayed candidate, even if this wave returned fewer than six.
+                break
         verified = matched[start:target]
-        partial = deadline is not None and time.monotonic() >= deadline
+        short_preview = preview and 0 < len(matched) < target and len(candidates) < len(eligible)
+        partial = short_preview or (deadline is not None and time.monotonic() >= deadline)
         if partial:
             verified = [record for record in matched if record.get("price_verified")][:min(page_size, self.SLOW_PAGE_SIZE)]
             if not verified:
@@ -1387,16 +1434,35 @@ class SmartSearch:
         model_alternatives = not related_eligible and bool(other_models)
         if model_alternatives:
             related_eligible = sorted(other_models, key=rank)
+        unconfirmed_terms = []
+        if (page == 1 and fallback and original_categories and allow_alternatives
+                and not eligible and not related_eligible):
+            required_terms = set(category_attributes)
+            for scope in subtype_scopes:
+                required_terms.update(scope.get("requiredTerms", []))
+            related_eligible, unconfirmed_terms = category_options(
+                query, original_records, original_categories, applied_brands, intent, required_terms)
+            related_eligible.sort(key=rank)
         if not eligible and related_eligible and page == 1 and allow_alternatives:
-            batch = self.verifier(related_eligible[:min(page_size, 6)], top_k=min(page_size, 6),
+            limit = min(page_size, 6)
+            candidates_to_check = min(12, len(related_eligible)) if unconfirmed_terms else limit
+            batch = self.verifier(related_eligible[:candidates_to_check], top_k=candidates_to_check,
                                   city=city, price_min=intent.price_min, price_max=intent.price_max,
-                                  include_out_of_stock=not model_alternatives, **verification_options)
+                                  include_out_of_stock=not (model_alternatives or unconfirmed_terms), **verification_options)
             if deadline is not None and time.monotonic() >= deadline and not any(r.get("price_verified") for r in batch):
                 raise SearchUnavailable("Search timed out before alternative product prices could be confirmed. Please retry.")
-            alternatives = [card(r) for r in batch if not has_budget or r.get("price_verified")]
+            if unconfirmed_terms:
+                alternatives = [card(r) for r in batch if r.get("price_verified")
+                                and r.get("stock_verified") and r.get("availability_status") == "in_stock"][:limit]
+                if not alternatives and candidates_to_check in (batch.verification["price_unverified_count"], batch.verification["stock_unverified_count"]):
+                    raise SearchUnavailable("Current product price or availability could not be verified")
+            else:
+                alternatives = [card(r) for r in batch if not has_budget or r.get("price_verified")]
             alternative_verification = batch.verification
             resolution.update(status="alternatives" if alternatives else "no_matches",
-                              relaxedAttributes=[intent.model] if model_alternatives else sorted(category_attributes))
+                              relaxedAttributes=unconfirmed_terms or ([intent.model] if model_alternatives else sorted(category_attributes)))
+            if alternatives and unconfirmed_terms:
+                resolution.update(suggestedCategories=list(original_categories))
         elif not eligible:
             resolution["status"] = "no_matches"
         requested_category = resolution["requestedCategory"]
@@ -1406,7 +1472,10 @@ class SmartSearch:
                 requested_category = mapping.source
                 resolution.update(requestedCategory=mapping.source, matchType="semantic")
         category_notice = None
-        if alternatives and model_alternatives:
+        if alternatives and unconfirmed_terms:
+            category_notice = ("Available options in this category are shown below. "
+                               "Open a product to check its features.")
+        elif alternatives and model_alternatives:
             category_notice = f"Other models in the same category match your remaining requirements. Model {intent.model} was not found."
         elif alternatives:
             category_notice = (f"No matching {requested_category or 'requested subtype'} products were found in the searched catalogue window. "
