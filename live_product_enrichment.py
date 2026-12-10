@@ -1,5 +1,5 @@
 """Request-time product verification. No vector writes or price/stock cache."""
-from concurrent.futures import ThreadPoolExecutor, wait
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 import math
 import json
@@ -47,10 +47,11 @@ def deadline_seconds():
 
 class LiveResults(list):
     """Keep verification/error metadata request-local, including empty results."""
-    def __init__(self, records, metadata, error=None):
+    def __init__(self, records, metadata, error=None, *, nearest_above_budget=None):
         super().__init__(records)
         self.verification = metadata
         self.verification_error = error
+        self.nearest_above_budget = nearest_above_budget
 
 
 def merge_live(record, detail, city):
@@ -112,19 +113,24 @@ def merge_live(record, detail, city):
 
 
 def enrich(records, *, top_k, city, price_min=None, price_max=None, fetch=None,
-           include_out_of_stock=False, request_deadline=None):
+           include_out_of_stock=False, request_deadline=None, preview=False):
     if fetch is None:
         from tools.Product_details import fetch_live_details
         fetch = fetch_live_details
     # Overfetch a few candidates for live budget checks, never scan the catalogue.
     candidates = records[:min(20, max(top_k, 10))]
-    details = {}
+    checked = {}
     budget = price_min is not None or price_max is not None
     def budget_match(record):
         # A catalogue price can suggest options during an outage, never confirm
         # a current budget match or override a successfully verified live price.
         price = record["price"] if record["price_verified"] else record.get("catalogue_price")
         return price is not None and (price_min is None or price >= price_min) and (price_max is None or price <= price_max)
+
+    def eligible(record):
+        return ((include_out_of_stock or record["availability_status"] != "out_of_stock")
+                and not (record.get("web_display_verified") and not record.get("web_display"))
+                and (not budget or budget_match(record)))
 
     deadline = time.monotonic() + deadline_seconds()
     if request_deadline is not None:
@@ -141,24 +147,37 @@ def enrich(records, *, top_k, city, price_min=None, price_max=None, fetch=None,
                 pending[future] = position
             except Exception:
                 _slots.release()
-        if pending:
-            done, unfinished = wait(pending, timeout=max(0, deadline - time.monotonic()))
-            for future in done:
-                try:
-                    details[pending[future]] = future.result()
-                except Exception:
-                    pass
-            for future in unfinished:
+        preview_end = 0
+        collect_until = deadline
+        # Lookups are already running concurrently. Consume them in catalogue
+        # order so an early response can resume at the correct candidate.
+        for future, position in pending.items():
+            try:
+                detail = future.result(timeout=max(0, collect_until - time.monotonic()))
+            except Exception:
+                if preview_end and not future.done():
+                    break
+                continue
+            record = merge_live(candidates[position], detail, city)
+            checked[position] = record
+            if (preview and record["price_verified"] and eligible(record)
+                    and (include_out_of_stock or record["availability_status"] == "in_stock")):
+                # Collect other ready cards for up to 150 ms after the first.
+                if not preview_end:
+                    collect_until = min(deadline, time.monotonic() + 0.15)
+                preview_end = position + 1
+        for future in pending:
+            if not future.done():
                 future.cancel()
+        if preview_end:
+            candidates = candidates[:preview_end]
         # All batches share one deadline and the existing worker capacity.
-        merged = [merge_live(record, details.get(i), city) for i, record in enumerate(candidates)]
+        merged = [checked[i] if i in checked else merge_live(record, None, city)
+                  for i, record in enumerate(candidates)]
         unknown_price = sum(not r["price_verified"] for r in merged)
         unknown_stock = sum(not r["stock_verified"] for r in merged)
-        filtered = [r for r in merged
-                    if (include_out_of_stock or r["availability_status"] != "out_of_stock")
-                    and not (r.get("web_display_verified") and not r.get("web_display"))
-                    and (not budget or budget_match(r))]
-        if (len(filtered) >= top_k or unknown_price or unknown_stock
+        filtered = [r for r in merged if eligible(r)]
+        if (preview_end or len(filtered) >= top_k or unknown_price or unknown_stock
                 or len(candidates) >= min(20, len(records)) or time.monotonic() >= deadline):
             break
         # Sold-out or over-budget first results must not hide a suitable later
@@ -185,15 +204,17 @@ def enrich(records, *, top_k, city, price_min=None, price_max=None, fetch=None,
         "catalogue_fallback_count": sum(bool(r.get("catalogue_fallback")) for r in filtered[:top_k]),
         "scope": "retrieved_candidates_only", "cached": False,
     }
+    nearest = None
     if price_max is not None:
         above_budget = [r for r in merged if r["price_verified"] and r["stock_verified"]
+                        and not (r["web_display_verified"] and not r["web_display"])
                         and r["availability_status"] == "in_stock" and r["price"] > price_max]
         if above_budget:
             nearest = min(above_budget, key=lambda r: r["price"])
             verification["nearest_above_budget"] = {
                 key: nearest[key] for key in ("product_id", "product_name", "selling_price", "stock_city")
             }
-    return LiveResults(filtered[:top_k], verification, error)
+    return LiveResults(filtered[:top_k], verification, error, nearest_above_budget=nearest)
 
 
 def live_card_fields(record):

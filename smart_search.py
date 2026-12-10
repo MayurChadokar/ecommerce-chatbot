@@ -18,6 +18,7 @@ import httpx
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, StrictStr, ValidationError
 from langchain_core.messages import SystemMessage, HumanMessage
 from product_index import EMBEDDING_MODEL
+from product_availability import stock_status
 from product_pricing import pricing_fields
 from live_product_enrichment import enrich, live_card_fields
 from search_brand_rules import EXACT_WORDS, resolve_brands, catalogue_variant, exact_requested, GroundingError
@@ -1102,6 +1103,7 @@ class SmartSearch:
         deadline = None if candidate_offset is None else search_started + self.RESPONSE_SECONDS
         preview = page == 1 and candidate_offset == 0 and page_size <= self.PREVIEW_SIZE
         verification_options = {} if deadline is None else {"request_deadline": deadline}
+        page_verification_options = {**verification_options, "preview": True} if preview else verification_options
         source = self.catalogue
         if not source.is_available:
             raise SearchUnavailable("Product catalogue unavailable")
@@ -1139,10 +1141,17 @@ class SmartSearch:
         if selected and (not lexical.categories or resolution["matchType"] in {"unknown", "attribute"}):
             interpretation_query += " " + category.strip()
         interpretation_started = time.monotonic()
-        discovery = discovery_intent(query, lexical) if not selected or resolution["matchType"] in {
-            "exact", "family", "equivalent"} else None
+        known_scope = not selected or resolution["matchType"] in {"exact", "family", "equivalent"}
+        discovery = discovery_intent(query, lexical) if known_scope else None
+        # Cursor pages use the same category scope and ranking on every request.
+        # A fully parsed product type and price range need no remote interpretation.
+        catalogue_budget = (candidate_offset is not None and known_scope and bool(lexical.categories)
+                            and (lexical.price_min is not None or lexical.price_max is not None)
+                            and not (lexical.brands or lexical.attributes or lexical.model or lexical.preferences))
         if discovery is not None:
             intent, fallback, interpretation_source = discovery, None, "catalogue"
+        elif catalogue_budget:
+            intent, fallback, interpretation_source = lexical, None, "catalogue"
         else:
             intent, normalized, corrections, fallback, interpretation_source = self.interpret(interpretation_query, taxonomy, brand_match)
         interpretation_ms = round((time.monotonic() - interpretation_started) * 1000, 1)
@@ -1358,7 +1367,11 @@ class SmartSearch:
             return ((intent.price_min is None or snapshot_price >= intent.price_min) and
                     (intent.price_max is None or snapshot_price <= intent.price_max))
         def rank(record):
+            stock_rank = 0
+            if catalogue_budget:
+                stock_rank = {"in_stock": 0, "unknown": 1, "out_of_stock": 2}[stock_status(record.get("instock"))]
             return (not (sku and normalize(record["sku"]) == normalize(sku)), not likely_in_budget(record),
+                    stock_rank,
                     bool(intent.brands and record["brand"] not in intent.brands),
                     -sum(preference_score(p, record) for p in intent.preferences))
         eligible.sort(key=rank)
@@ -1387,6 +1400,7 @@ class SmartSearch:
         target = start + page_size
         candidates = []
         matched = []
+        nearest_above_budget = None
         has_budget = bool(budget_filter)
         unknown = 0
         stock_unknown = 0
@@ -1403,16 +1417,25 @@ class SmartSearch:
                 batch_limit = 2 * self.PREVIEW_SIZE if preview else 20
             size = min(20, batch_limit, len(eligible) - len(candidates))
             chunk = eligible[len(candidates):len(candidates) + size]
-            candidates.extend(chunk)
             verification_started = time.monotonic()
             batch = self.verifier(chunk, top_k=size,
                                   city=city, price_min=intent.price_min, price_max=intent.price_max,
-                                  include_out_of_stock=discovery is None, **verification_options)
+                                  include_out_of_stock=discovery is None and not catalogue_budget,
+                                  **page_verification_options)
+            if page == 1 and intent.categories and intent.price_max is not None and not resolution.get("relaxedCategories"):
+                option = batch.nearest_above_budget
+                if option and (nearest_above_budget is None or option["price"] < nearest_above_budget["price"]):
+                    nearest_above_budget = option
+            # A preview can return before lower-ranked lookups finish. Leave
+            # that suffix available to the next cursor even for a small catalogue.
+            candidates.extend(chunk[:batch.verification["candidate_count"]] if preview else chunk)
             verification_ms += (time.monotonic() - verification_started) * 1000
             unknown += batch.verification["price_unverified_count"]
             stock_unknown += batch.verification["stock_unverified_count"]
             out_of_stock += batch.verification.get("out_of_stock_count", 0)
-            matched.extend(record for record in batch if not (has_budget or preview) or record.get("price_verified"))
+            matched.extend(record for record in batch
+                           if (not (has_budget or preview) or record.get("price_verified"))
+                           and (not catalogue_budget or record.get("availability_status") == "in_stock"))
             if preview and matched:
                 # Paint the verified prefix now. The cursor resumes at the first
                 # undisplayed candidate, even if this wave returned fewer than six.
@@ -1422,12 +1445,14 @@ class SmartSearch:
         partial = short_preview or (deadline is not None and time.monotonic() >= deadline)
         if partial:
             verified = [record for record in matched if record.get("price_verified")][:min(page_size, self.SLOW_PAGE_SIZE)]
-            if not verified:
+            if not verified and nearest_above_budget is None:
                 raise SearchUnavailable("Search timed out before any product prices could be confirmed. Please retry.")
         if candidates and unknown == len(candidates) and not matched:
             raise SearchUnavailable("Current product prices unavailable; try again later")
-        if not matched and unknown:
+        if not matched and unknown and nearest_above_budget is None:
             raise SearchUnavailable("Cannot confirm budget matches while current prices are unavailable")
+        if catalogue_budget and not matched and stock_unknown and nearest_above_budget is None:
+            raise SearchUnavailable("Current product availability could not be verified")
         alternatives = []
         alternative_verification = None
         allow_alternatives = all(scope.get("_allowAlternatives", True) for scope in subtype_scopes)
@@ -1472,7 +1497,17 @@ class SmartSearch:
                 requested_category = mapping.source
                 resolution.update(requestedCategory=mapping.source, matchType="semantic")
         category_notice = None
-        if alternatives and unconfirmed_terms:
+        price_alternative = nearest_above_budget if not matched else None
+        if price_alternative:
+            alternatives = [card(price_alternative)]
+            resolution.update(status="alternatives", relaxedAttributes=["price_max"])
+            cap = f"₹{intent.price_max:,.2f}".rstrip("0").rstrip(".")
+            if partial or unknown or stock_unknown:
+                category_notice = f"We couldn't finish checking every option within your {cap} budget."
+            else:
+                category_notice = f"We found no match within your {cap} budget among the products checked."
+            category_notice += " This in-stock option in the same category is above your budget."
+        elif alternatives and unconfirmed_terms:
             category_notice = ("Available options in this category are shown below. "
                                "Open a product to check its features.")
         elif alternatives and model_alternatives:
@@ -1503,6 +1538,8 @@ class SmartSearch:
                 more = consumed < len(eligible)
             if more:
                 next_offset = candidate_offset + consumed
+        elif candidate_offset is not None and price_alternative and more:
+            next_offset = candidate_offset + len(candidates)
         def match_reason(record):
             reasons = []
             if record.get("brand") in applied_brands:
