@@ -98,7 +98,10 @@ ALIASES = {"voltus": "voltas", "underr": "under", "refregistor": "refrigerator",
            "वोल्टास": "voltas", "टीवी": "tv", "लैपटॉप": "laptop"}
 STOP = set("a an the me mujhe chahiye chaiye dikhao dikha show find search for with ka ki ke mein me hai please pls product products buy want i wala wali wale and aur rs inr rupees rupaye best good achha achi अच्छा अच्छी रुपये रुपए तक अंदर में का की के मुझे चाहिए दिखाओ".split())
 # Request verbs must not become literal product filters during AI fallback.
-STOP |= {"batao", "btao", "बताओ", "need", "my", "that"}
+STOP |= {"batao", "btao", "बताओ", "need", "my", "that", "accha", "acha"}
+# Consume the request phrase before a product word, preserving model codes
+# such as EK3710 and EK 01 even in conversational searches.
+HINGLISH_ARTICLE = re.compile(r"\b(?:mujhe|mujhey|mujhko|mujko)\s+(?:na\s+)?ek(?=\s+[^\W\d_])")
 PREFERENCES = {"gaming", "office", "study", "student", "travel"}
 CAMERA_PREFERENCE = re.compile(
     r"\b(?:(?:good|great|best|excellent|high[ -]quality|ach+h?[ai]|acch[ai])\s+cameras?"
@@ -189,6 +192,7 @@ def deterministic(query, taxonomy):
             corrections.append({"from": before, "to": after})
     # Catalogue labels use 'Double Door Refrigerator' for the two-door style.
     remaining = re.sub(r"\b(?:two|2|double)[ -]+doors?(?=\s+refrigerator\b)", "double door", text)
+    remaining = HINGLISH_ARTICLE.sub(" ", remaining)
     low = high = None
     # Consume ranges first so two explicit limits cannot collapse into one.
     patterns = [
@@ -951,6 +955,9 @@ class SmartSearch:
         # Catalogue brand identity is already exact. A brand-only request must
         # not depend on a provider deciding which product category it belongs to.
         if base.brands and not (base.categories or base.attributes or base.preferences):
+            return base, normalized, corrections, None, "catalogue"
+        if (base.categories and HINGLISH_ARTICLE.search(normalized)
+                and not (base.brands or base.attributes or base.preferences or base.model)):
             return base, normalized, corrections, None, "catalogue"
         if (base.model and not base.attributes and not base.preferences
                 and (not base.brands and not base.categories or re.search(r"[./_-]", base.model))):
