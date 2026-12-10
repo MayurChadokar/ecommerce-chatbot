@@ -59,9 +59,9 @@ import json
 search_tool = product_search_instance
 
 # Stateless website search uses the same unbound AI client and catalogue.
-from chat import response_model
-from smart_search_api import create_smart_search_blueprint
-app.register_blueprint(create_smart_search_blueprint(search_tool, response_model))
+from chat import product_discovery
+from smart_search_api import product_search_blueprint
+app.register_blueprint(product_search_blueprint(product_discovery))
 
 @app.route("/health", methods=["GET"])
 def health():

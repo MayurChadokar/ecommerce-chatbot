@@ -206,7 +206,9 @@ class SearchInput(BaseModel):
 
 
 # Import the new product search tool
-from tools.product_search_tool import search_products
+from tools.product_search_tool import product_search_instance, search_products
+from tools.product_discovery import create_product_discovery_tool
+from smart_search import SmartSearch
 # Import the store location tool
 from tools.get_nearby_store import get_near_store
 # Import the product details tool
@@ -271,7 +273,9 @@ You MUST respond with EXACTLY this JSON structure - NO nested JSON strings, NO e
 }
 
 TOOL USAGE RULES:
-1. Use search_products ONLY when user asks for NEW products they haven't seen yet
+1. For open-ended shopping ("items under 5k", "electronics", "gifts for college"),
+   use smart_discovery with the full request and put its returned cards in products.
+   Use search_products for specific NEW products they haven't seen yet.
 2. Use get_near_store ONLY when user asks about store locations by city or zipcode
 3. Use get_filtered_product_details_tool ONLY when the user wants MORE DETAILS about
    ONE specific product. Use a product_id provided by the user or from previous results;
@@ -537,25 +541,27 @@ logger = logging.getLogger(__name__)
 
 
 def _build_model(model_name):
-    """Build a tool-capable Gemini client with bounded SDK retries."""
+    """Build the Gemini client used for interpretation and tool binding."""
     return ChatGoogleGenerativeAI(
         model=model_name,
         temperature=0.2,
         max_retries=3,
         google_api_key=google_api_key,
-    ).bind_tools(tools)
+    )
 
 
 # Use a second model only when the primary provider request fails. This keeps
 # tool schemas and the customer-facing JSON contract unchanged.
-model = _build_model(PRIMARY_GEMINI_MODEL)
+response_model = _build_model(PRIMARY_GEMINI_MODEL)
+product_discovery = SmartSearch(product_search_instance, response_model)
+tools.append(create_product_discovery_tool(product_discovery))
+model = response_model.bind_tools(tools)
 fallback_model = (
-    _build_model(FALLBACK_GEMINI_MODEL)
+    _build_model(FALLBACK_GEMINI_MODEL).bind_tools(tools)
     if FALLBACK_GEMINI_MODEL != PRIMARY_GEMINI_MODEL else None
 )
 # Render tool results with a client that has no tools bound. A prompt saying
 # "do not call tools again" alone did not prevent a second, unrelated bulk call.
-response_model = model.bound
 fallback_response_model = fallback_model.bound if fallback_model else None
 
 # Test the model with tools

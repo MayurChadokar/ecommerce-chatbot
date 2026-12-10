@@ -6,8 +6,11 @@ from smart_search import SearchUnavailable, SmartSearch
 
 
 def create_smart_search_blueprint(catalogue, ai_client):
+    return product_search_blueprint(SmartSearch(catalogue, ai_client))
+
+
+def product_search_blueprint(service):
     api = Blueprint("smart_search", __name__)
-    service = SmartSearch(catalogue, ai_client)
     cors_origins = frozenset(
         origin.strip() for origin in os.getenv(
             "SMART_SEARCH_CORS_ORIGINS", "*",

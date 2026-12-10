@@ -223,7 +223,7 @@ def collect_live_products(messages):
             products = {}
         if getattr(message, "type", None) != "tool":
             continue
-        if getattr(message, "name", "") not in {"search_products", "browse_catalog", "recommend_products", "get_filtered_product_details"}:
+        if getattr(message, "name", "") not in {"search_products", "browse_catalog", "smart_discovery", "recommend_products", "get_filtered_product_details"}:
             continue
         try:
             payload = message.content

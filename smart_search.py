@@ -2,6 +2,7 @@
 from concurrent.futures import Future, ThreadPoolExecutor, TimeoutError
 from collections import OrderedDict
 from difflib import SequenceMatcher
+from itertools import zip_longest
 import json
 import logging
 import math
@@ -93,11 +94,19 @@ ALIASES = {"voltus": "voltas", "underr": "under", "refregistor": "refrigerator",
            "वोल्टास": "voltas", "टीवी": "tv", "लैपटॉप": "laptop"}
 STOP = set("a an the me mujhe chahiye chaiye dikhao dikha show find search for with ka ki ke mein me hai please pls product products buy want i wala wali wale and aur rs inr rupees rupaye best good achha achi अच्छा अच्छी रुपये रुपए तक अंदर में का की के मुझे चाहिए दिखाओ".split())
 # Request verbs must not become literal product filters during AI fallback.
-STOP |= {"batao", "btao", "बताओ"}
+STOP |= {"batao", "btao", "बताओ", "need", "my", "that"}
 PREFERENCES = {"gaming", "office", "study", "student", "travel"}
-CAMERA_PREFERENCE = re.compile(r"\b(?:good|great|best|excellent|high[ -]quality)\s+camera\b")
+CAMERA_PREFERENCE = re.compile(
+    r"\b(?:(?:good|great|best|excellent|high[ -]quality|ach+h?[ai]|acch[ai])\s+cameras?"
+    r"|(?:taking|takes?)\s+(?:(?:good|great|sharp|clear)\s+)?(?:photos|pictures)"
+    r"|photography)\b"
+)
 PHONE_QUERY = re.compile(r"\b(?:smart\s*phones?|phones?|mobiles?|iphones?|android)\b")
-ENERGY_PREFERENCE = re.compile(r"\benergy[ -]+efficien(?:t|cy)\b")
+ENERGY_PREFERENCE = re.compile(
+    r"\b(?:energy[ -]+efficien(?:t|cy)|(?:energy|power)[ -]+saving"
+    r"|(?:uses?|consumes?)\s+less\s+(?:electricity|energy|power)"
+    r"|kam\s+bijli\s+(?:khane|lene|kharach\s+karne|kharch\s+karne))\b"
+)
 ENERGY_STARS = re.compile(
     r"(?<![\d.])([1-5])\s*[- ]?\s*stars?\b|"
     r"\b(?:star|energy(?:\s+efficiency)?|bee)\s+rating\s*[:=]?\s*([1-5])\b(?!\.\d)"
@@ -173,26 +182,32 @@ def deterministic(query, taxonomy):
         if re.search(phrase_pattern(before), text):
             text = re.sub(phrase_pattern(before), after, text)
             corrections.append({"from": before, "to": after})
-    remaining = text
+    # Catalogue labels use 'Double Door Refrigerator' for the two-door style.
+    remaining = re.sub(r"\b(?:two|2|double)[ -]+doors?(?=\s+refrigerator\b)", "double door", text)
     low = high = None
     # Consume ranges first so two explicit limits cannot collapse into one.
     patterns = [
         (rf"(?:between\s+)?({AMOUNT})\s+(?:to|and|se|से)\s+({AMOUNT})(?:\s+(?:ke beech|तक))?", "range"),
-        (rf"(?:under|below|upto|up to|maximum|max|budget)\s*(?:₹|rs\.?|inr)?\s*({AMOUNT})", "max"),
+        (rf"(?:under|below|upto|up to|maximum|max|budget(?:\s+(?:is|of))?)\s*(?:₹|rs\.?|inr)?\s*({AMOUNT})", "max"),
         (rf"({AMOUNT})\s*(?:ke andar|se kam|tak|तक|के अंदर|से कम)", "max"),
         (rf"(?:above|over|minimum|min)\s*(?:₹|rs\.?|inr)?\s*({AMOUNT})", "min"),
         (rf"({AMOUNT})\s*(?:se upar|से ऊपर)", "min"),
-        (r"(\d[\d,]*(?:\.\d+)?\s*(?:k|lakh|lac|hazar|hazaar|हजार|हज़ार|लाख))\b", "max"),
+        (r"(?:(?:₹|rs\.?|inr)\s*)?(\d[\d,]*(?:\.\d+)?\s*(?:k|lakh|lac|hazar|hazaar|हजार|हज़ार|लाख))\b", "max"),
     ]
-    # Bare 4K/8K next to a TV request is display resolution, not INR 4,000/8,000.
+    # Bare display resolutions can also occur next to a projector request.
     catalogue_names = taxonomy["categories"] + [n["name"] for n in taxonomy.get("categoryTree", [])]
-    resolution_terms = set(re.findall(r"\b\d+k\b", normalize(" ".join(catalogue_names))))
+    resolution_terms = {"4k", "8k"} | set(re.findall(r"\b\d+k\b", normalize(" ".join(catalogue_names))))
     aliases = category_aliases(taxonomy["categories"], taxonomy)
-    tv_request = any(re.search(phrase_pattern(alias), text) and any(c.endswith(" TV") for c in cats)
-                     for alias, cats in aliases.items())
+    display_request = any(re.search(phrase_pattern(alias), text)
+                          and any(c.endswith(" TV") or category_stem(c) == "projector" for c in cats)
+                          for alias, cats in aliases.items())
     for position, (pattern, kind) in enumerate(patterns):
+        # A price expression must start and end outside a catalogue code.
+        # Internal punctuation in PX728-4K and WH-1000XM5 belongs to the model.
+        pattern = rf"(?<!\w)(?<!\w[./-])(?:{pattern})(?!\w|[./-]\w)"
         def technical(match):
-            return position == len(patterns) - 1 and tv_request and normalize(match[1]) in resolution_terms
+            return (position == len(patterns) - 1 and display_request
+                    and normalize(match[0]) in resolution_terms)
         for match in list(re.finditer(pattern, remaining)):
             if technical(match):
                 continue
@@ -356,7 +371,8 @@ def interpretation_prompt(query, taxonomy, unresolved, brand_match):
         "The hierarchy context gives real parent scopes. Choose indexed descendants within the requested parent. "
         "A known unindexed subtype (matchType attribute) must keep its distinctive properties as factual attributes "
         "while searching the supplied parent scope: Linux stays linux, 8K stays 8k, smart stays smart. "
-        "4K/8K in TV requests is resolution, not money; only explicit money wording makes it a budget. "
+        "Bare 4K/8K in TV and projector requests is resolution. Preserve complete model codes, including their suffixes. "
+        "Only explicit money wording makes a display resolution token a budget. "
         "Category is optional. When the request names only brands, optionally with a budget, "
         "search those brands across all categories: leave categories empty and set category_status supported. "
         "Do not infer a product category from a brand or mark the absence of a category ambiguous/unsupported. "
@@ -571,6 +587,9 @@ def merge_interpretation(base, parsed, query, taxonomy, brand_match="family"):
         return result, []
     if base.categories and parsed.categories and not set(parsed.categories).issubset(base.categories):
         raise GroundingError("AI changed an explicit category")
+    if (base.categories and not base.attributes and parsed.attributes
+            and {"camera", "energy efficiency"}.intersection(base.preferences)):
+        raise GroundingError("A shopping preference cannot introduce a required specification")
     # Reject ambiguous source-bucket selection; the AI must choose the family
     # itself in the repair call. Never silently rewrite its semantic filters.
     families = category_families(taxonomy["categories"])
@@ -604,6 +623,9 @@ def merge_interpretation(base, parsed, query, taxonomy, brand_match="family"):
         known, proposed = getattr(base, field), getattr(parsed, field)
         if known is not None and proposed is not None and known != proposed:
             raise GroundingError("AI changed an explicit budget")
+    catalogue_code = base.model if re.search(r"[./_-]", base.model) else ""
+    if catalogue_code and parsed.model and not literal_match(catalogue_code, {"product_name": parsed.model}):
+        raise GroundingError("Preserve the complete catalogue model code")
     if parsed.model and not literal_match(parsed.model, {"product_name": query}):
         raise GroundingError("AI changed an explicit model")
     fields = {"brand": parsed.brands, "category": parsed.categories,
@@ -633,6 +655,10 @@ def merge_interpretation(base, parsed, query, taxonomy, brand_match="family"):
             price = getattr(parsed, mapping.kind)
             if price is None or len(mapping.values) != 1 or float(mapping.values[0]) != price:
                 raise GroundingError("Invalid money resolution")
+            if catalogue_code and getattr(base, mapping.kind) is None:
+                outside_code = re.sub(phrase_pattern(catalogue_code), " ", normalize(query))
+                if not phrase_in(mapping.source, outside_code):
+                    raise GroundingError("A model code cannot supply a budget")
         else:
             matches_field = bool(mapping.values) and all(any(
                 literal_match(v, {"product_name": target}) if mapping.kind in {"attribute", "model", "preference"}
@@ -721,6 +747,7 @@ def merge_interpretation(base, parsed, query, taxonomy, brand_match="family"):
     result = Interpretation.model_validate(parsed.model_dump(exclude={"resolutions", "category_status"}))
     result.brands = resolved_brands
     result.categories = result.categories or base.categories
+    result.model = result.model or catalogue_code
     result.price_min = base.price_min if base.price_min is not None else result.price_min
     result.price_max = base.price_max if base.price_max is not None else result.price_max
     result.preferences = sorted(set(base.preferences + result.preferences))
@@ -781,12 +808,50 @@ def semantic_retrieval_query(intent, normalized_query):
     return " ".join(grounded) or normalized_query
 
 
+DISCOVERY_WORDS = set("browse explore browsing item items electronic electronics gadget gadgets options recommendations suggestions ideas kuch accha acha achha badhiya samaan saman".split())
+DISCOVERY_USES = {"college", "gift", "gifts", "gifting", "birthday", "school", "work", "office", "study", "student", "gaming", "travel"}
+NON_PRODUCT_REQUEST = re.compile(
+    r"\b(?:polic(?:y|ies)|refunds?|terms and conditions|customer (?:care|support)|"
+    r"(?:track|cancel) (?:my |the )?order|order (?:status|tracking)|"
+    r"(?:nearest|nearby|locate|find|closest) (?:a |the |lotus )?(?:store|showroom)|"
+    r"(?:store|shop|showroom|branch)\s+(?:(?:ka|ki|ke)\s+)?(?:location|address|hours|timings?|near|in|kaha\w*|kidhar)|"
+    r"(?:electronics|lotus) (?:store|showroom)\s*[?!.]*$|(?:store|showroom) hai\b|"
+    r"where is (?:the |your |a )?(?:store|showroom))\b",
+    re.I,
+)
+
+
+def discovery_intent(query, lexical):
+    """Recognize open shopping requests only when every residual term is accounted for."""
+    if lexical.brands or lexical.categories or lexical.model:
+        return None
+    words = set(normalize(query).strip(" ?!.,").split())
+    remaining = {normalize(a).strip(" ?!.,") for a in lexical.attributes}
+    if remaining - (DISCOVERY_WORDS | DISCOVERY_USES | FILLER | {"what"}):
+        return None
+    uses = sorted(set(lexical.preferences) | (remaining & DISCOVERY_USES))
+    if not (uses or lexical.price_min is not None or lexical.price_max is not None
+            or words & (DISCOVERY_WORDS | {"products", "product", "recommend", "suggest"})):
+        return None
+    return lexical.model_copy(update={"attributes": [], "preferences": uses})
+
+
+def mix_categories(records):
+    """Preserve ranking within each category while spreading the first page across them."""
+    groups = {}
+    for record in records:
+        groups.setdefault(record["category"], []).append(record)
+    return [record for row in zip_longest(*groups.values()) for record in row if record is not None]
+
+
 def card(record):
+    prices = pricing_fields(record)
+    prices.pop("store_offer_price", None)
     return {"product_id": record["product_id"], "product_name": record["product_name"],
             "product_url": record["product_url"], "product_image": record.get("image_url", ""),
             "brand": record.get("brand", ""), "category": record.get("category", ""),
             "sku": record.get("sku", ""), "features": record.get("features", []),
-            **pricing_fields(record), **live_card_fields(record)}
+            **prices, **live_card_fields(record)}
 
 
 class SmartSearch:
@@ -812,8 +877,8 @@ class SmartSearch:
         # not depend on a provider deciding which product category it belongs to.
         if base.brands and not (base.categories or base.attributes or base.preferences):
             return base, normalized, corrections, None, "catalogue"
-        if (base.model and not base.brands and not base.categories
-                and not base.attributes and not base.preferences):
+        if (base.model and not base.attributes and not base.preferences
+                and (not base.brands and not base.categories or re.search(r"[./_-]", base.model))):
             return base, normalized, corrections, None, "catalogue"
         # A priced request for one exact category or a catalogue-derived family
         # is already complete. Avoid provider latency for common searches such
@@ -921,6 +986,7 @@ class SmartSearch:
         _, brands = resolve_brands(intent.brands, intent.brands, intent.categories, taxonomy, query)
         return {"query": query, "selectedCategory": category.strip(), "normalizedQuery": normalize(query),
                 "products": [], "alternatives": [], "message": message,
+                "resultType": "clarification" if resolution.get("status") == "clarification_required" else "no_matches",
                 "clarificationRequired": resolution.get("status") == "clarification_required",
                 "categoryResolution": {k: v for k, v in resolution.items() if k != "requiredTerms" and not k.startswith("_")},
                 "interpretedQuery": intent.model_dump(), "appliedFilters": intent.model_dump(exclude={"preferences"}),
@@ -975,9 +1041,14 @@ class SmartSearch:
                 resolution.update(matchType="equivalent", matchedCategories=sorted(alias))
         selected_categories = resolution["matchedCategories"]
         try:
-            lexical = deterministic(query, taxonomy)[0]
+            lexical, normalized, corrections = deterministic(query, taxonomy)
         except ValueError:
-            lexical = deterministic(query, {**taxonomy, "categories": [], "categoryTree": []})[0]
+            lexical, normalized, corrections = deterministic(query, {**taxonomy, "categories": [], "categoryTree": []})
+        if (NON_PRODUCT_REQUEST.search(query) or normalize(query).strip(" ?!.,") in
+                {"store", "stores", "shop", "showroom", "returns", "return", "warranty", "order status"}):
+            resolution["status"] = "clarification_required"
+            return self._empty_result(query, page, page_size, city, category, lexical, taxonomy, resolution,
+                                      "Search for a product, category or budget, such as electronics under 5000.")
         if selected_categories and lexical.categories and not set(lexical.categories).intersection(selected_categories):
             resolution.update(status="clarification_required", suggestedCategories=sorted(set(lexical.categories + selected_categories)))
             return self._empty_result(query, page, page_size, city, category, lexical, taxonomy, resolution,
@@ -990,7 +1061,12 @@ class SmartSearch:
         if selected and (not lexical.categories or resolution["matchType"] in {"unknown", "attribute"}):
             interpretation_query += " " + category.strip()
         interpretation_started = time.monotonic()
-        intent, normalized, corrections, fallback, interpretation_source = self.interpret(interpretation_query, taxonomy, brand_match)
+        discovery = discovery_intent(query, lexical) if not selected or resolution["matchType"] in {
+            "exact", "family", "equivalent"} else None
+        if discovery is not None:
+            intent, fallback, interpretation_source = discovery, None, "catalogue"
+        else:
+            intent, normalized, corrections, fallback, interpretation_source = self.interpret(interpretation_query, taxonomy, brand_match)
         interpretation_ms = round((time.monotonic() - interpretation_started) * 1000, 1)
         intent = intent.model_copy(deep=True)
         if intent._category_status == "unsupported" and not selected:
@@ -1081,7 +1157,9 @@ class SmartSearch:
         try:
             # Embed canonical intent after AI translation, not the original typo
             # or conversational filler. Filters and live budgets remain separate.
-            retrieval_query = semantic_retrieval_query(intent, normalized)
+            retrieval_query = semantic_retrieval_query(intent, "electronics appliances" if discovery is not None else normalized)
+            if discovery is not None and intent.preferences and not intent.categories:
+                retrieval_query = "electronics products for " + " ".join(intent.preferences)
             vectors = {}
 
             def query_catalogue(query_text, limit, metadata_filter):
@@ -1098,6 +1176,20 @@ class SmartSearch:
             records = [r for m in matches if (r := source._record(m.id, m.metadata or {}, m.score))]
             if matches and not records:
                 raise SearchUnavailable("Catalogue records could not be validated")
+            if discovery is not None and not selected and len(matches) >= self.WINDOW:
+                # A saturated semantic window may contain only one category.
+                # Fetch a bounded sample from other indexed categories as well.
+                represented = {r["category"] for r in records}
+                other_categories = sorted(set(taxonomy["categories"]) - represented)
+                if len(represented) < 3 and other_categories:
+                    extra_filters = {**filters, "category": {"$in": other_categories}}
+                    if budget_filter:
+                        extra_filters["price"] = budget_filter
+                    try:
+                        extra = query_catalogue(retrieval_query, 24, extra_filters)
+                        records.extend(r for m in extra if (r := source._record(m.id, m.metadata or {}, m.score)))
+                    except Exception as error:
+                        logger.warning("Discovery category sample unavailable (%s)", type(error).__name__)
             # A customer may use a device family as context for a different
             # product function ("iphone pencil", "laptop bag", "phone
             # charger"). If that category contains no literal product match,
@@ -1107,7 +1199,7 @@ class SmartSearch:
             category_has_literal_match = any(all(
                 literal_match(term, record) for term in literal_terms if term
             ) for record in records)
-            if (not selected and intent.categories and intent.attributes
+            if (not selected and intent.categories and intent.attributes and not intent.preferences
                     and not category_has_literal_match):
                 requested_categories = list(intent.categories)
                 relaxed_intent = intent.model_copy(deep=True)
@@ -1134,7 +1226,7 @@ class SmartSearch:
                 except Exception as error:
                     logger.warning("Smart Search budget shortlist failed (%s)", type(error).__name__)
             # Exact SKU retrieval does not depend on its semantic rank within the window.
-            sku = intent.model or (normalized if not intent.categories and not intent.brands
+            sku = intent.model or (normalized if discovery is None and not intent.categories and not intent.brands
                                   and re.fullmatch(r"[\w-]+", normalized) else "")
             if sku:
                 exact_filter = {**filters, "sku": {"$eq": sku.upper()}}
@@ -1157,9 +1249,10 @@ class SmartSearch:
                 continue
             unchanged_attributes = [a for a in intent.attributes if a not in category_attributes]
             exact_sku = bool(sku and normalize(record.get("sku", "")) == normalize(sku))
-            if not exact_sku and not all(
+            required_terms = unchanged_attributes if exact_sku else [*unchanged_attributes, intent.model]
+            if not all(
                     literal_match(a, record) or product_prefix_match(a, record)
-                    for a in [*unchanged_attributes, intent.model] if a):
+                    for a in required_terms if a):
                 continue
             if all(literal_match(a, record) for a in category_attributes):
                 eligible.append(record)
@@ -1175,6 +1268,8 @@ class SmartSearch:
                     bool(intent.brands and record["brand"] not in intent.brands),
                     -sum(preference_score(p, record) for p in intent.preferences))
         eligible.sort(key=rank)
+        if discovery is not None and not selected:
+            eligible = mix_categories(eligible)
         related_eligible.sort(key=rank)
         eligible = eligible[:self.WINDOW]
         start = (page - 1) * page_size
@@ -1186,10 +1281,8 @@ class SmartSearch:
         stock_unknown = 0
         out_of_stock = 0
         verification_ms = 0.0
-        # Page live-verified matches. Smart Search deliberately retains sold-out
-        # products so customers can still find them with an unavailable label;
-        # web-hidden products and products outside a requested budget stay out.
-        # Recheck the prefix for numbered pages; live prices/stock are not cached.
+        # Direct lookup can show an unavailable card. Broad recommendations skip
+        # confirmed sold-out products. Recheck the live prefix on each page.
         while len(candidates) < len(eligible) and len(matched) < target:
             batch_limit = 20 if has_budget else target - len(matched)
             size = min(20, batch_limit, len(eligible) - len(candidates))
@@ -1198,7 +1291,7 @@ class SmartSearch:
             verification_started = time.monotonic()
             batch = self.verifier(chunk, top_k=size,
                                   city=city, price_min=intent.price_min, price_max=intent.price_max,
-                                  include_out_of_stock=True)
+                                  include_out_of_stock=discovery is None)
             verification_ms += (time.monotonic() - verification_started) * 1000
             unknown += batch.verification["price_unverified_count"]
             stock_unknown += batch.verification["stock_unverified_count"]
@@ -1273,6 +1366,7 @@ class SmartSearch:
         }
         result = {
             "query": query, "selectedCategory": category.strip(), "normalizedQuery": normalize(query), "products": product_cards,
+            "resultType": "products" if product_cards else "alternatives" if alternatives else "no_matches",
             "alternatives": alternatives, "clarificationRequired": False,
             "categoryResolution": {k: v for k, v in resolution.items() if k != "requiredTerms" and not k.startswith("_")},
             "message": category_notice or "Matching products found.",
