@@ -49,12 +49,14 @@ class TermResolution(BaseModel):
     source: StrictStr = Field(min_length=1, max_length=150)
     kind: Literal["brand", "category", "attribute", "model", "preference", "filler", "shopping_language", "price_min", "price_max"]
     values: list[StrictStr] = Field(max_length=256)
+    request_meaning: Literal["show", "recommend", "buy", "availability", "courtesy"] | None = None
 
 
 class LexicalIntent(Interpretation):
     # Raw conversational words are not yet specifications. They must reach the
     # LLM even when there are more words than the structured attribute limit.
     attributes: list[StrictStr] = Field(max_length=300)
+    _exclusive_price_max: float | None = PrivateAttr(default=None)
 
 
 class AIInterpretation(Interpretation):
@@ -63,6 +65,34 @@ class AIInterpretation(Interpretation):
     intent_type: Literal["browse", "product_type", "exact_model", "clarify"] = "product_type"
     clarification_question: StrictStr = Field(default="", max_length=180)
     category_status: Literal["supported", "ambiguous", "unsupported"] = "supported"
+
+
+class RequestWording(BaseModel):
+    decision: Literal["request_only", "needs_catalogue_interpretation"]
+    request_terms: list[StrictStr]
+
+
+def wording_candidate(base, query, taxonomy):
+    """Only simplify language around an independently identified search target."""
+    if len(query.split()) < 5 or not base.attributes or not (
+            base.categories or base.brands or base.price_min is not None or base.price_max is not None):
+        return None
+    if re.search(r"\b(?:without|except|excluding|exclude|not|no|only|bina|nahi|nahin|mat|na)\b", normalize(query)):
+        return None
+    unit = primary_unit(base.categories)
+    kept = [term for term in base.attributes if unit and SPEC_PATTERNS[unit].fullmatch(term)]
+    pending = [term for term in base.attributes if term not in kept]
+    if not pending or any(set(tokens(term)) & (COLORS | HARD_SPEC_WORDS | EXACT_WORDS)
+                          or re.search(r"\d", term) for term in pending):
+        return None
+    # A lone unknown noun with only a price may be a brand or product name.
+    if not (base.categories or base.brands) and len(pending) == 1 and not (
+            set(tokens(query)) & (DISCOVERY_WORDS | {"product", "products"})):
+        return None
+    names = set(taxonomy["brands"]) | set(category_aliases(taxonomy["categories"], taxonomy))
+    if any(normalize(name) not in FILLER | DISCOVERY_WORDS and phrase_in(name, " ".join(pending)) for name in names):
+        return None
+    return kept, pending
 
 
 def provider_schema(taxonomy=None):
@@ -93,7 +123,7 @@ def provider_schema(taxonomy=None):
     return result
 
 
-ALIASES = {"voltus": "voltas", "underr": "under", "refregistor": "refrigerator",
+ALIASES = {"dikho": "dikhao", "voltus": "voltas", "underr": "under", "refregistor": "refrigerator",
            "refrigirator": "refrigerator", "refrigator": "refrigerator",
            "fridge": "refrigerator", "फ्रिज": "refrigerator",
            "रेफ्रिजरेटर": "refrigerator", "सैमसंग": "samsung",
@@ -121,6 +151,23 @@ ENERGY_STARS = re.compile(
     r"\b(?:star|energy(?:\s+efficiency)?|bee)\s+rating\s*[:=]?\s*([1-5])\b(?!\.\d)"
 )
 AMOUNT = r"(?:\d[\d,]*(?:\.\d+)?)\s*(?:lakh|lac|hazar|hazaar|thousand|हजार|हज़ार|लाख|k)?"
+NUMBER_WORDS = dict(zip("one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen".split(), range(1, 20)))
+NUMBER_WORDS.update(dict(zip("twenty thirty forty fifty sixty seventy eighty ninety".split(), range(20, 100, 10))))
+NUMBER_WORDS.update(dict(zip("ek do teen chaar paanch chhe saat aath nau das".split(), range(1, 11))))
+SPOKEN_AMOUNT = re.compile(
+    r"\b(" + "|".join(NUMBER_WORDS) + r")(?:[ -](" + "|".join(list(NUMBER_WORDS)[:9]) +
+    r"))?\s+(thousand|hazaar|hazar|lakh|lac)\b")
+
+
+def numeric_amount(match):
+    major, minor, scale = match.groups()
+    before, after = match.string[:match.start()], match.string[match.end():]
+    if not (re.search(r"(?:\b(?:under|below|less than|within|upto|to|between|and|above|over|budget|inr|rs\.?)|₹)\s*$", before)
+            or re.match(r"\s*(?:rupees?|rupaye|ke\b|se\b|tak\b|रुपये)", after)):
+        return match[0]
+    if minor and (NUMBER_WORDS[major] < 20 or NUMBER_WORDS[major] % 10):
+        return match[0]
+    return f"{NUMBER_WORDS[major] + NUMBER_WORDS.get(minor, 0)} {scale}"
 _pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="smart-interpret")
 _slots = threading.BoundedSemaphore(4)
 logger = logging.getLogger(__name__)
@@ -254,13 +301,17 @@ def deterministic(query, taxonomy):
             corrections.append({"from": before, "to": after})
     # Catalogue labels use 'Double Door Refrigerator' for the two-door style.
     remaining = re.sub(r"\b(?:two|2|double)[ -]+doors?(?=\s+refrigerator\b)", "double door", text)
+    remaining = SPOKEN_AMOUNT.sub(numeric_amount, remaining)
     remaining = HINGLISH_ARTICLE.sub(" ", remaining)
     low = high = None
+    exclusive_max = None
     # Consume ranges first so two explicit limits cannot collapse into one.
     patterns = [
         (rf"(?:between\s+)?({AMOUNT})\s+(?:to|and|se|से)\s+({AMOUNT})(?:\s+(?:ke beech|तक))?", "range"),
-        (rf"(?:under|below|upto|up to|maximum|max|budget(?:\s+(?:is|of))?)\s*(?:₹|rs\.?|inr)?\s*({AMOUNT})", "max"),
-        (rf"({AMOUNT})\s*(?:ke andar|se kam|tak|तक|के अंदर|से कम)", "max"),
+        (rf"(?:below|less than)\s*(?:₹|rs\.?|inr)?\s*({AMOUNT})", "below"),
+        (rf"(?:under|upto|up to|maximum|max|budget(?:\s+(?:is|of))?)\s*(?:₹|rs\.?|inr)?\s*({AMOUNT})", "max"),
+        (rf"({AMOUNT})\s*(?:rupees?|rupaye|रुपये)?\s*(?:se kam|से कम)", "below"),
+        (rf"({AMOUNT})\s*(?:ke andar|tak|तक|के अंदर)", "max"),
         (rf"(?:₹\s*|rs\.?\s*|inr\s*)?({AMOUNT})\s*(?:rupees?|rupaye|रुपये)?\s*(?:(?:ke|se)\s+(?:niche|neeche|nichey)|(?:के|से)\s+नीचे)", "below"),
         (rf"(?:above|over|minimum|min)\s*(?:₹|rs\.?|inr)?\s*({AMOUNT})", "min"),
         (rf"({AMOUNT})\s*(?:se upar|से ऊपर)", "min"),
@@ -290,6 +341,7 @@ def deterministic(query, taxonomy):
             elif kind in {"max", "below"}:
                 if kind == "below":
                     # Live prices are in rupees and paise; "ke neeche" excludes the boundary.
+                    exclusive_max = min(exclusive_max, values[0]) if exclusive_max is not None else values[0]
                     values[0] = max(0, float(Decimal(str(values[0])) - Decimal("0.01")))
                 high = min(high if high is not None else values[0], values[0])
             else:
@@ -379,9 +431,12 @@ def deterministic(query, taxonomy):
         r"\d+(?:\.\d+)?\s*(?:gb|tb|litres?|liters?|l|inch|ton|star)\b|[^\s,?!]+", residual)
     if accessory:
         attributes.append(accessory.group("item"))
-    return LexicalIntent(brands=brands, categories=sorted(categories), price_min=low,
-                          price_max=high, model=model, attributes=attributes,
-                          preferences=sorted(preferences)), text, corrections
+    intent = LexicalIntent(brands=brands, categories=sorted(categories), price_min=low,
+                           price_max=high, model=model, attributes=attributes,
+                           preferences=sorted(preferences))
+    if exclusive_max is not None and Decimal(str(high)) + Decimal("0.01") == Decimal(str(exclusive_max)):
+        intent._exclusive_price_max = exclusive_max
+    return intent, text, corrections
 
 
 def ai_timeout():
@@ -457,7 +512,13 @@ def interpretation_prompt(query, taxonomy, unresolved, brand_match):
         "A budget-only request is browse, and 'college ke liye laptop' already identifies a device. "
         "For all other routes leave clarification_question empty. Quote original source phrases "
         "in resolutions for each required filter. Use shopping_language with empty values for a phrase "
-        "whose meaning is just asking to see or buy something. Subjective goals and recipients are "
+        "whose meaning is just asking to see or buy something. Interpret conversational spans by "
+        "meaning even for unfamiliar spellings, Romanized Hindi, or English idioms. For filler or "
+        "shopping_language set request_meaning to its speech act (show, recommend, buy, availability, "
+        "or courtesy). Quote the entire relevant span from the original request. Split any product "
+        "name, feature, negation, or amount into its own resolution. Never classify a noun you do "
+        "not understand as a request. Translate written-out amounts into INR and cite the original "
+        "amount phrase. Subjective goals and recipients are "
         "preferences for ranking. For 'koi mast cheez dikhao under 5k' browse with only price_max 5000. "
         "Do not turn a request phrase into an attribute. An unfamiliar possible brand, model or product "
         "name is not shopping_language: preserve the name for lookup or set category_status ambiguous. "
@@ -532,15 +593,17 @@ def transient_transport_cause(error):
     return None
 
 
-def ai_interpret(client, query, taxonomy, unresolved=None, brand_match="family", validator=None):
+def ai_interpret(client, query, taxonomy, unresolved=None, brand_match="family", validator=None, fallback_client=None,
+                 wording=None):
     """Shared unbound client, separate messages/schema, bounded outstanding calls."""
     if not _slots.acquire(blocking=False):
         return None, "ai_busy"
     timeout = ai_timeout()
     deadline = time.monotonic() + timeout
     def invoke():
-        prompt = interpretation_prompt(query, taxonomy, unresolved, brand_match)
-        structured = client.with_structured_output(provider_schema(taxonomy), method="json_schema")
+        provider = client
+        structured = None
+        prompt = None
         feedback = ""
         for attempt in range(2):
             try:
@@ -549,13 +612,32 @@ def ai_interpret(client, query, taxonomy, unresolved=None, brand_match="family",
                     raise TimeoutError()
                 # Both attempts share ONE caller deadline. No conversation,
                 # invalid response text, tools or history enter the repair call.
+                classify = wording is not None and attempt == 0
+                if not classify and prompt is None:
+                    prompt = interpretation_prompt(query, taxonomy, unresolved, brand_match)
+                instruction = ("Read the shopper's complete English, Hindi or Hinglish sentence. "
+                    "The catalogue parser already extracted the product category, brand, budget and measurements when present. "
+                    "Decide whether EVERY residual term listed below is solely a request to see, recommend, buy, "
+                    "or browse any products, a generic reference to options, or politeness. Consider idioms and typos in context. "
+                    "If so return request_only and copy all listed residual terms verbatim. "
+                    "If any term names an item, unknown name, feature, comparison, exclusion, use case, preference, "
+                    "or is ambiguous, return needs_catalogue_interpretation. Residual terms: " + json.dumps(wording, ensure_ascii=False)
+                    if classify else prompt + feedback)
+                if structured is None or (wording is not None and attempt == 1):
+                    schema = RequestWording.model_json_schema() if classify else provider_schema(taxonomy)
+                    structured = provider.with_structured_output(schema, method="json_schema")
                 value = structured.invoke(
-                    [SystemMessage(content=prompt + feedback), HumanMessage(content=query)],
+                    [SystemMessage(content=instruction), HumanMessage(content=query)],
                     max_retries=1, timeout=remaining,
                     # Gemini's server deadline has a ten-second minimum. Keep
                     # the local HTTP timeout within our remaining budget while
                     # configuring that separate server header compatibly.
                     http_options={"headers": {"X-Server-Timeout": str(max(10, math.ceil(remaining)))}})
+                if classify:
+                    wording_result = RequestWording.model_validate(value)
+                    if wording_result.decision == "request_only" and sorted(wording_result.request_terms) == sorted(wording):
+                        return wording_result
+                    continue
                 result = canonicalize_labels(AIInterpretation.model_validate(value), taxonomy)
                 if (any(b not in taxonomy["brands"] for b in result.brands)
                         or any(c not in taxonomy["categories"] for c in result.categories)
@@ -582,7 +664,14 @@ def ai_interpret(client, query, taxonomy, unresolved=None, brand_match="family",
                             "For missing category evidence supply a category resolution copied from the query.")
             except Exception as error:
                 cause = transient_transport_cause(error)
-                if cause is None or attempt or deadline - time.monotonic() < 2:
+                if attempt or deadline - time.monotonic() < 2:
+                    raise
+                if fallback_client is not None:
+                    provider = fallback_client
+                    structured = None
+                    logger.warning("Retrying interpretation with fallback model after %s", type(error).__name__)
+                    continue
+                if cause is None:
                     raise
                 # Two total attempts, shared with schema repair. A dropped
                 # connection gets one retry using the remaining caller budget;
@@ -735,6 +824,10 @@ def merge_interpretation(base, parsed, query, taxonomy, brand_match="family"):
     for field in ("price_min", "price_max"):
         known, proposed = getattr(base, field), getattr(parsed, field)
         if known is not None and proposed is not None and known != proposed:
+            # Gemini can quote the original ceiling; the final filters keep
+            # the inclusive, paise-adjusted maximum from the lexical parse.
+            if field == "price_max" and proposed == base._exclusive_price_max:
+                continue
             raise GroundingError("AI changed an explicit budget")
     # Display resolutions and mobile network generations can be classified as
     # attributes by the interpreter even though they resemble compact codes.
@@ -753,17 +846,34 @@ def merge_interpretation(base, parsed, query, taxonomy, brand_match="family"):
     for mapping in sorted(parsed.resolutions, key=lambda r: r.kind == "filler"):
         if not phrase_in(mapping.source, query):
             raise GroundingError("Resolution source is absent from the query")
-        if mapping.kind == "shopping_language":
+        if mapping.kind == "shopping_language" or (mapping.kind == "filler" and mapping.request_meaning):
             words = set(tokens(mapping.source))
             catalogue_words = set(tokens(" ".join(taxonomy["brands"] + taxonomy["categories"])))
             protected = COLORS | HARD_SPEC_WORDS | EXACT_WORDS | (catalogue_words - FILLER - DISCOVERY_WORDS)
             # An unexplained noun phrase such as "noise cancellation" could
             # be a real product feature, even if absent from the taxonomy.
             request_words = (FILLER | DISCOVERY_WORDS) - {"with", "and", "for", "a", "an", "the", "ka", "ki", "ke"}
+            # An unfamiliar request verb can be understood in context. Require
+            # an independent shopping target so an isolated unknown name with
+            # a price cannot be turned into a general catalogue browse.
+            rest = re.sub(phrase_pattern(normalize(mapping.source)), " ", normalize(query))
+            other_words = set(tokens(rest))
+            has_target = bool(base.brands or base.categories or base.model
+                              or other_words & (DISCOVERY_WORDS | {"product", "products"}))
+            semantic_request = mapping.request_meaning is not None and (
+                has_target or (len(words) > 1 and bool(words & request_words)))
+            if semantic_request:
+                # Match complete catalogue names. A fragment of a compound
+                # label (e.g. "up" from "Pop Up Toaster") is not a product.
+                protected = COLORS | HARD_SPEC_WORDS | EXACT_WORDS
+                names = set(taxonomy["brands"]) | set(category_aliases(taxonomy["categories"], taxonomy))
+                if any(normalize(name) not in FILLER | DISCOVERY_WORDS and phrase_in(name, mapping.source)
+                       for name in names):
+                    raise GroundingError("A catalogue name cannot be discarded as request language")
             if (mapping.values or words & protected or any(ch.isdigit() for ch in mapping.source)
-                    or (len(words) == 1 and not words & (DISCOVERY_WORDS | FILLER))
-                    or not words.intersection(request_words)
-                    or words.intersection({"without", "except", "excluding", "sirf", "only", "bina"})
+                    or (not semantic_request and not words.intersection(request_words))
+                    or words.intersection(EXACT_WORDS | {"without", "except", "excluding", "exclude",
+                                                        "not", "no", "nahi", "nahin", "mat", "bina", "नहीं", "बिना"})
                     or (base.model and phrase_in(base.model, mapping.source))):
                 raise GroundingError("A product constraint cannot be discarded as shopping language")
         elif mapping.kind == "filler":
@@ -778,7 +888,7 @@ def merge_interpretation(base, parsed, query, taxonomy, brand_match="family"):
                     for other in parsed.resolutions if other.kind != "filler"):
                 continue
             if mapping.values or not set(normalize(mapping.source).split()).issubset(FILLER):
-                raise GroundingError("A constraint cannot be discarded as filler")
+                raise GroundingError("Unresolved filler: classify the original request phrase by request_meaning, or preserve it as a product requirement")
         elif mapping.kind in {"price_min", "price_max"}:
             price = getattr(parsed, mapping.kind)
             if price is None or len(mapping.values) != 1 or float(mapping.values[0]) != price:
@@ -977,6 +1087,11 @@ def discovery_intent(query, lexical):
         return None
     words = set(normalize(query).strip(" ?!.,").split())
     remaining = {normalize(a).strip(" ?!.,") for a in lexical.attributes}
+    # Roman Hindi request verbs take productive politeness/imperative endings.
+    # Consume an entire inflected verb only in this budget/browse grammar.
+    if lexical.price_min is not None or lexical.price_max is not None or words & DISCOVERY_WORDS:
+        request_verb = r"(?:dikh|bat|batal)aa?(?:o|[iy]+(?:e|ein)(?:ga)?)"
+        remaining = {term for term in remaining if not re.fullmatch(request_verb, term)}
     # A recipient is ranking context for a gift, never a product title filter.
     recipient = re.search(r"\b(?:for (?:my )?(mom|mother|dad|father|parents|sister|brother|friend)|"
                           r"(papa|mummy|maa|dost|bhai|behen) ke liye)\b", normalize(query))
@@ -1051,9 +1166,10 @@ class SmartSearch:
     VERIFIED_BATCH_SIZE = 12
     SLOW_PAGE_SIZE = 10
 
-    def __init__(self, catalogue, ai_client, taxonomy=None, verifier=enrich):
+    def __init__(self, catalogue, ai_client, taxonomy=None, verifier=enrich, *, fallback_client=None):
         self.catalogue = catalogue
         self.ai_client = ai_client
+        self.fallback_client = fallback_client
         self.verifier = verifier
         self.taxonomy = taxonomy
         self._interpretations = OrderedDict()
@@ -1151,9 +1267,17 @@ class SmartSearch:
                 self._pending_interpretations.pop(key, None)
 
     def _interpret_uncached(self, query, taxonomy, brand_match, base, corrections):
+        wording = wording_candidate(base, query, taxonomy)
         parsed, fallback = ai_interpret(
             self.ai_client, query, taxonomy, base.attributes, brand_match,
+            **({"wording": wording[1]} if wording else {}),
+            **({"fallback_client": self.fallback_client} if self.fallback_client is not None else {}),
             validator=lambda value: merge_interpretation(base, value, query, taxonomy, brand_match))
+        if isinstance(parsed, RequestWording):
+            intent = base.model_copy(deep=True)
+            intent.attributes = wording[0]
+            intent._browse = not (intent.categories or intent.brands or intent.model)
+            return intent, corrections, None, "ai"
         if parsed:
             try:
                 intent, ai_corrections = merge_interpretation(base, parsed, query, taxonomy, brand_match)
