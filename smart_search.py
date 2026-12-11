@@ -146,6 +146,24 @@ def phrase_pattern(value):
     return r"(?<!\w)" + re.escape(value) + r"(?!\w)"
 
 
+# These constructions name the thing being bought. "Phone with a charger"
+# describes a phone and intentionally does not match either construction.
+DEVICE_NOUN = r"(?P<device>mobile(?: phone)?|smartphone|phone|iphone|laptop|notebook|macbook)"
+ACCESSORY_NOUN = r"(?P<item>charger|adapter|cable|cover|case|sleeve|bag|stylus|pencil|stand)s?"
+ACCESSORY_REQUESTS = (
+    re.compile(rf"\b{DEVICE_NOUN}\s+(?:(?:ke liye|ka|ki|ke)\s+)?{ACCESSORY_NOUN}\b"),
+    re.compile(rf"\b{ACCESSORY_NOUN}\s+for\s+(?:(?:my|a|an|the)\s+)?{DEVICE_NOUN}\b"),
+)
+
+
+def accessory_request(text):
+    for pattern in ACCESSORY_REQUESTS:
+        match = pattern.search(text)
+        if match:
+            return match
+    return None
+
+
 def category_aliases(categories, taxonomy=None):
     groups = {
         "refrigerator": [c for c in categories if "Refrigerator" in c],
@@ -181,6 +199,48 @@ def category_aliases(categories, taxonomy=None):
                 continue
             groups[alias] = scope
     return {key: value for key, value in groups.items() if value}
+
+
+PRIMARY_SPECS = {
+    # unit, category suffix, catalogue field, accepted unit spellings
+    "ton": (" AC", r"tonnage|ac capacity|capacity", r"tonnes?|tons?|टन"),
+    "inch": (" TV", r"screen size|display size|screen diagonal", r"inches|inch|इंच"),
+    "l": ("Refrigerator", r"capacity|total capacity|gross capacity|net capacity|total volume",
+          r"litres?|liters?|ltrs?|l|लीटर"),
+}
+SPEC_NUMBER = r"(?<![\w.])(\d+(?:\.\d+)?)"
+SPEC_PATTERNS = {unit: re.compile(rf"{SPEC_NUMBER}[\s-]*(?:{spellings})(?!\w)", re.I)
+                 for unit, (_, _, spellings) in PRIMARY_SPECS.items()}
+
+
+def primary_unit(categories):
+    return next((unit for unit, (suffix, _, _) in PRIMARY_SPECS.items()
+                 if categories and all(c.endswith(suffix) for c in categories)), None)
+
+
+def catalogue_measurement(record, unit):
+    pattern = SPEC_PATTERNS[unit]
+    label = PRIMARY_SPECS[unit][1]
+    features = record.get("features") or []
+    fields = list(features) if isinstance(features, list) else [str(features)]
+    fields.extend((record.get("description") or "").split("|"))
+    values = set()
+    for field in fields:
+        key, sep, value = str(field).strip().partition(":")
+        if not sep or not re.fullmatch(rf"(?:{label})(?:\s*\([^()]+\))?", key.strip(), re.I):
+            continue
+        values.update(map(Decimal, pattern.findall(value)))
+        # A bare number needs a unit on the field label; Tonnage implies tons.
+        if re.fullmatch(r"\s*\d+(?:\.\d+)?\s*", value) and (
+                key.casefold() == "tonnage" or re.search(rf"\((?:{PRIMARY_SPECS[unit][2]})\)", key, re.I)):
+            values.add(Decimal(value.strip()))
+    if not values:
+        values.update(map(Decimal, pattern.findall(record["product_name"])))
+    if not values and unit == "ton":
+        for field in fields:
+            values.update(map(Decimal, pattern.findall(str(field))))
+            values.update(map(Decimal, re.findall(r"\btonnage\s*[:=-]\s*(\d+(?:\.\d+)?)\b", str(field), re.I)))
+    return next(iter(values)) if len(values) == 1 else None
 
 
 def deterministic(query, taxonomy):
@@ -248,6 +308,13 @@ def deterministic(query, taxonomy):
         for word in EXACT_WORDS:
             remaining = re.sub(phrase_pattern(word), " ", remaining)
     categories = []
+    accessory = accessory_request(remaining)
+    if accessory:
+        device, item = accessory.group("device", "item")
+        department = "computer" if device in {"laptop", "notebook", "macbook"} else "mobile"
+        labels = {item, f"{device} {item}", f"{department} {item}", f"{department} accessory"}
+        categories = [c for c in taxonomy["categories"] if category_stem(c) in labels]
+        remaining = remaining[:accessory.start()] + " " + remaining[accessory.end():]
     for alias, values in sorted(aliases.items(), key=lambda p: -len(p[0])):
         if alias in PREFERENCES:
             # "Gaming" is also a store department. In a natural-language
@@ -276,6 +343,9 @@ def deterministic(query, taxonomy):
             categories = list(categories)
             corrections.append({"from": unresolved_type, "to": corrected_type})
             remaining = " "
+    unit = primary_unit(categories)
+    if unit:
+        remaining = SPEC_PATTERNS[unit].sub(lambda m: f"{m[1]} {unit}", remaining)
     preferences.update(p for p in PREFERENCES if re.search(phrase_pattern(p), remaining))
     words = [w for w in remaining.split() if w not in STOP and w not in preferences]
     residual = " ".join(words).strip(" ?!.,")
@@ -300,6 +370,8 @@ def deterministic(query, taxonomy):
     # with their numbers (256 GB) so they cannot match unrelated numeric fields.
     attributes = re.findall(
         r"\d+(?:\.\d+)?\s*(?:gb|tb|litres?|liters?|l|inch|ton|star)\b|[^\s,?!]+", residual)
+    if accessory:
+        attributes.append(accessory.group("item"))
     return LexicalIntent(brands=brands, categories=sorted(categories), price_min=low,
                           price_max=high, model=model, attributes=attributes,
                           preferences=sorted(preferences)), text, corrections
@@ -810,6 +882,24 @@ def literal_match(term, record):
     return " " + " ".join(tokens(term)) + " " in haystack
 
 
+def attribute_match(term, record):
+    if literal_match(term, {**record, "features": ""}) or product_prefix_match(term, record):
+        return True
+    wanted = spec_tokens(term)
+    fields = record.get("features") or []
+    fields = list(fields) if isinstance(fields, list) else [str(fields)]
+    fields.extend(part for part in (record.get("description") or "").split("|") if ":" in part)
+    for field in fields:
+        label, separator, value = str(field).partition(":")
+        if literal_match(term, {"features": field}):
+            return True
+        if separator:
+            key, spec = spec_tokens(label), spec_tokens(value)
+            if wanted in (spec, key + spec, spec + key):
+                return True
+    return False
+
+
 def product_prefix_match(term, record):
     """Conservative autocomplete match for one short product-name word."""
     parts = tokens(term)
@@ -880,7 +970,7 @@ def discovery_intent(query, lexical):
 
 
 def category_options(query, records, categories, brands, intent, required_terms):
-    """Find related choices within the original category after a lexical fallback."""
+    """Keep explicit specifications while offering clearly labelled category alternatives."""
     # Keep exclusions out of the positive-only fallback. "Mujhe na ek ..."
     # introduces a request; "Samsung na dikhana" excludes a product.
     statement = re.sub(r"^\s*(?:mujhe|mujhko|mujko)\s+na\s+(?=(?:ek|koi)\b)", "", normalize(query))
@@ -902,13 +992,13 @@ def category_options(query, records, categories, brands, intent, required_terms)
     for term in intent.attributes:
         if (term in required or re.search(r"\d", term)
                 or set(tokens(term)) & (COLORS | HARD_SPEC_WORDS)
-                or any(literal_match(term, r) for r in scoped.values())):
+                or any(attribute_match(term, r) for r in scoped.values())):
             required.add(term)
         else:
             unconfirmed.append(term)
     if not unconfirmed:
         return [], []
-    options = [r for r in scoped.values() if all(literal_match(term, r) for term in required)]
+    options = [r for r in scoped.values() if all(attribute_match(term, r) for term in required)]
     return options, unconfirmed
 
 
@@ -933,7 +1023,7 @@ def card(record):
 class SmartSearch:
     WINDOW = 200
     RESPONSE_SECONDS = 18
-    PREVIEW_SIZE = 6
+    VERIFIED_BATCH_SIZE = 12
     SLOW_PAGE_SIZE = 10
 
     def __init__(self, catalogue, ai_client, taxonomy=None, verifier=enrich):
@@ -952,6 +1042,10 @@ class SmartSearch:
             # Let the LLM resolve conversational/multiple category mentions;
             # lexical parsing is a safety guard, not the semantic decision-maker.
             base, normalized, corrections = deterministic(query, {**taxonomy, "categories": [], "categoryTree": []})
+        unit = primary_unit(base.categories)
+        if (unit and len(base.attributes) == 1 and SPEC_PATTERNS[unit].fullmatch(base.attributes[0])
+                and not base.preferences and not base.model):
+            return base, normalized, corrections, None, "catalogue"
         # Catalogue brand identity is already exact. A brand-only request must
         # not depend on a provider deciding which product category it belongs to.
         if base.brands and not (base.categories or base.attributes or base.preferences):
@@ -1042,6 +1136,11 @@ class SmartSearch:
             except (ValueError, TypeError):
                 logger.info("Smart interpretation failed grounding validation")
                 fallback = "invalid_ai_output"
+        # Keep unknown words available to the AI. On fallback, descriptions
+        # already recognised as shopping language need no literal title match.
+        if base.categories:
+            shopping_words = FILLER | DISCOVERY_WORDS
+            base.attributes = [a for a in base.attributes if a not in shopping_words]
         return base, corrections, fallback, "keyword"
 
     def vocabulary(self):
@@ -1108,7 +1207,7 @@ class SmartSearch:
                *, candidate_offset=None):
         search_started = time.monotonic()
         deadline = None if candidate_offset is None else search_started + self.RESPONSE_SECONDS
-        preview = page == 1 and candidate_offset == 0 and page_size <= self.PREVIEW_SIZE
+        preview = candidate_offset is not None and page_size <= self.VERIFIED_BATCH_SIZE
         verification_options = {} if deadline is None else {"request_deadline": deadline}
         page_verification_options = {**verification_options, "preview": True} if preview else verification_options
         source = self.catalogue
@@ -1127,9 +1226,11 @@ class SmartSearch:
             if alias:
                 resolution.update(matchType="equivalent", matchedCategories=sorted(alias))
         selected_categories = resolution["matchedCategories"]
+        conflicting_categories = False
         try:
             lexical, normalized, corrections = deterministic(query, taxonomy)
         except ValueError:
+            conflicting_categories = True
             lexical, normalized, corrections = deterministic(query, {**taxonomy, "categories": [], "categoryTree": []})
         if (NON_PRODUCT_REQUEST.search(query) or normalize(query).strip(" ?!.,") in
                 {"store", "stores", "shop", "showroom", "returns", "return", "warranty", "order status"}):
@@ -1152,7 +1253,7 @@ class SmartSearch:
         discovery = discovery_intent(query, lexical) if known_scope else None
         # Cursor pages use the same category scope and ranking on every request.
         # A fully parsed product type and price range need no remote interpretation.
-        catalogue_budget = (candidate_offset is not None and known_scope and bool(lexical.categories)
+        catalogue_budget = (candidate_offset is not None and known_scope and bool(lexical.categories or selected_categories)
                             and (lexical.price_min is not None or lexical.price_max is not None)
                             and not (lexical.brands or lexical.attributes or lexical.model or lexical.preferences))
         if discovery is not None:
@@ -1163,6 +1264,8 @@ class SmartSearch:
             intent, normalized, corrections, fallback, interpretation_source = self.interpret(interpretation_query, taxonomy, brand_match)
         interpretation_ms = round((time.monotonic() - interpretation_started) * 1000, 1)
         intent = intent.model_copy(deep=True)
+        if conflicting_categories and not intent.categories and (fallback or intent._category_status == "unsupported"):
+            intent._category_status = "ambiguous"
         if intent._browse and intent._category_status == "supported":
             discovery = intent
         if intent._category_status == "unsupported" and not selected and (intent.model or not intent.brands):
@@ -1170,6 +1273,7 @@ class SmartSearch:
             # names and SKUs are often absent from the category vocabulary;
             # literal post-filtering below prevents unrelated results while an
             # exact SKU lookup can bypass semantic-window ranking entirely.
+            intent.categories = list(lexical.categories)
             intent._category_status = "supported"
         if intent._category_status != "supported":
             resolution.update(status="clarification_required" if intent._category_status == "ambiguous" else "unavailable",
@@ -1219,7 +1323,9 @@ class SmartSearch:
         # parent for a particular brand (Apple earphones under Headphones). If
         # the exact brand/category pair is known-empty, walk the catalogue tree
         # to the nearest indexed parent instead of returning an empty result.
-        if not selected and applied_brands and intent.categories:
+        accessory = accessory_request(normalize(query))
+        parent_buckets = set()
+        if not selected and not accessory and applied_brands and intent.categories:
             supported = {category for brand in applied_brands
                          for category in taxonomy.get("brandCategories", {}).get(brand, [])}
             if not set(intent.categories).intersection(supported):
@@ -1234,11 +1340,7 @@ class SmartSearch:
                             replacements.append(node["name"])
                             break
                 if replacements:
-                    original_categories = list(intent.categories)
-                    intent.categories = sorted(set(replacements))
-                    resolution.update(matchedCategories=list(intent.categories),
-                                      relaxedCategories=original_categories,
-                                      matchType="related_product")
+                    parent_buckets = set(replacements) - set(intent.categories)
         if intent.price_min is not None and intent.price_max is not None and intent.price_min > intent.price_max:
             raise ValueError("Minimum budget exceeds maximum budget")
         filters = {"source": {"$eq": "sql_snapshot"}, "embedding_model": {"$eq": EMBEDDING_MODEL},
@@ -1246,7 +1348,7 @@ class SmartSearch:
         if applied_brands:
             filters["brand"] = {"$in": applied_brands}
         if intent.categories:
-            filters["category"] = {"$in": intent.categories}
+            filters["category"] = {"$in": sorted(set(intent.categories) | parent_buckets)}
         budget_filter = {operator: price for operator, price in
                          (("$gte", intent.price_min), ("$lte", intent.price_max)) if price is not None}
         catalogue_started = time.monotonic()
@@ -1276,10 +1378,6 @@ class SmartSearch:
 
             matches = query_catalogue(retrieval_query, self.WINDOW, filters)
             records = [r for m in matches if (r := source._record(m.id, m.metadata or {}, m.score))]
-            # Keep the first ranked category window. The accessory retry below
-            # can replace both records and intent.categories.
-            original_categories = tuple(intent.categories)
-            original_records = records
             if matches and not records:
                 raise SearchUnavailable("Catalogue records could not be validated")
             if discovery is not None and not selected and len(matches) >= self.WINDOW:
@@ -1296,32 +1394,6 @@ class SmartSearch:
                         records.extend(r for m in extra if (r := source._record(m.id, m.metadata or {}, m.score)))
                     except Exception as error:
                         logger.warning("Discovery category sample unavailable (%s)", type(error).__name__)
-            # A customer may use a device family as context for a different
-            # product function ("iphone pencil", "laptop bag", "phone
-            # charger"). If that category contains no literal product match,
-            # retry across the catalogue using the remaining product words.
-            # An explicitly selected UI category remains strict.
-            literal_terms = [*intent.attributes, intent.model]
-            category_has_literal_match = any(all(
-                literal_match(term, record) for term in literal_terms if term
-            ) for record in records)
-            if (not selected and intent.categories and intent.attributes and not intent.preferences
-                    and not category_has_literal_match):
-                requested_categories = list(intent.categories)
-                relaxed_intent = intent.model_copy(deep=True)
-                relaxed_intent.categories = []
-                relaxed_query = semantic_retrieval_query(relaxed_intent, normalized)
-                relaxed_filters = {key: value for key, value in filters.items() if key != "category"}
-                matches = query_catalogue(relaxed_query, self.WINDOW, relaxed_filters)
-                records = [r for m in matches
-                           if (r := source._record(m.id, m.metadata or {}, m.score))]
-                if matches and not records:
-                    raise SearchUnavailable("Catalogue records could not be validated")
-                intent.categories = []
-                filters = relaxed_filters
-                retrieval_query = relaxed_query
-                resolution.update(matchedCategories=[], relaxedCategories=requested_categories,
-                                  matchType="related_product")
             if budget_filter and len(matches) >= self.WINDOW:
                 # Recover likely budget candidates outside the semantic window.
                 # Retain the unfiltered query for products that have changed price.
@@ -1345,30 +1417,75 @@ class SmartSearch:
         eligible = []
         related_eligible = []
         other_models = []
-        for record in records:
-            pid = record["product_id"]
-            if pid in seen:
-                continue
-            seen.add(pid)
-            if applied_brands and record["brand"] not in applied_brands:
-                continue
-            if intent.categories and record["category"] not in intent.categories:
-                continue
-            unchanged_attributes = [a for a in intent.attributes if a not in category_attributes]
-            exact_sku = bool(sku and normalize(record.get("sku", "")) == normalize(sku))
-            if not all(
-                    literal_match(a, record) or product_prefix_match(a, record)
-                    for a in unchanged_attributes if a):
-                continue
-            subtype_matches = all(literal_match(a, record) for a in category_attributes)
-            if intent.model and not exact_sku and not literal_match(intent.model, record):
-                if intent.categories and subtype_matches:
-                    other_models.append(record)
-                continue
-            if subtype_matches:
-                eligible.append(record)
-            elif category_attributes:
-                related_eligible.append(record)
+        unit = primary_unit(intent.categories)
+        capacity_terms = [a for a in intent.attributes if unit and SPEC_PATTERNS[unit].fullmatch(a)]
+        capacity_term = capacity_terms[0] if len(capacity_terms) == 1 else None
+        requested_size = Decimal(SPEC_PATTERNS[unit].fullmatch(capacity_term)[1]) if capacity_term else None
+        nearby = []
+        def collect_candidates(batch_records):
+            for record in batch_records:
+                pid = record["product_id"]
+                if pid in seen:
+                    continue
+                seen.add(pid)
+                if applied_brands and record["brand"] not in applied_brands:
+                    continue
+                if intent.categories and record["category"] not in intent.categories:
+                    if record["category"] not in parent_buckets or not any(
+                            literal_match(category_stem(c), {"product_name": record["product_name"]})
+                            for c in intent.categories):
+                        continue
+                if accessory:
+                    device, item = accessory.group("device", "item")
+                    identity = {"product_name": record["product_name"], "category": category_stem(record["category"])}
+                    if not any(literal_match(noun, identity) for noun in (item, item + "s")):
+                        continue
+                    if (device in {"iphone", "macbook"} or not intent.categories) and not literal_match(device, record):
+                        continue
+                unchanged_attributes = [a for a in intent.attributes if a != capacity_term and a not in category_attributes
+                                        and not (accessory and a == accessory.group("item"))]
+                exact_sku = bool(sku and normalize(record.get("sku", "")) == normalize(sku))
+                if not all(attribute_match(a, record) for a in unchanged_attributes if a):
+                    continue
+                subtype_matches = all(literal_match(a, record) for a in category_attributes)
+                if capacity_term:
+                    size = catalogue_measurement(record, unit)
+                    if size is None:
+                        continue
+                    if size != requested_size:
+                        if subtype_matches and (not intent.model or exact_sku or literal_match(intent.model, record)):
+                            nearby.append((size, record))
+                        continue
+                if intent.model and not exact_sku and not literal_match(intent.model, record):
+                    if intent.categories and subtype_matches:
+                        other_models.append(record)
+                    continue
+                if subtype_matches:
+                    eligible.append(record)
+                elif category_attributes:
+                    related_eligible.append(record)
+
+        collect_candidates(records)
+        # A translation can lose a user's wording. Retry with the original
+        # sentence before declaring an empty page, using the same catalogue
+        # filters and the same product-level checks for both retrievals.
+        if (not eligible and normalize(query) != normalize(retrieval_query)
+                and (not matches or intent.attributes or intent.model or len(matches) >= self.WINDOW)):
+            raw_started = time.monotonic()
+            try:
+                raw_matches = query_catalogue(query, self.WINDOW, filters)
+                raw_records = [r for m in raw_matches if (r := source._record(m.id, m.metadata or {}, m.score))]
+            except Exception as error:
+                if not records:
+                    raise SearchUnavailable("Product catalogue query failed") from error
+                logger.warning("Original-query catalogue retry unavailable (%s)", type(error).__name__)
+            else:
+                collect_candidates(raw_records)
+                # Keep the user's own semantic ranking for related suggestions.
+                raw_ids = {r["product_id"] for r in raw_records}
+                records = raw_records + [r for r in records if r["product_id"] not in raw_ids]
+            catalogue_ms += (time.monotonic() - raw_started) * 1000
+
         def likely_in_budget(record):
             snapshot_price = record.get("selling_price", record["price"])
             return ((intent.price_min is None or snapshot_price >= intent.price_min) and
@@ -1413,50 +1530,53 @@ class SmartSearch:
         stock_unknown = 0
         out_of_stock = 0
         verification_ms = 0.0
+        no_worker_available = False
         # Direct lookup can show an unavailable card. Broad recommendations skip
         # confirmed sold-out products. Recheck the live prefix on each page.
         while len(candidates) < len(eligible) and len(matched) < target:
             if deadline is not None and time.monotonic() >= deadline:
                 break
             batch_limit = target - len(matched)
-            if has_budget:
-                # The preview fits in one default live-verification worker wave.
-                batch_limit = 2 * self.PREVIEW_SIZE if preview else 20
+            if preview:
+                batch_limit = self.VERIFIED_BATCH_SIZE
+            elif has_budget:
+                batch_limit = 20
             size = min(20, batch_limit, len(eligible) - len(candidates))
             chunk = eligible[len(candidates):len(candidates) + size]
             verification_started = time.monotonic()
-            batch = self.verifier(chunk, top_k=size,
+            direct_lookup = bool(intent.model or (sku and all(
+                normalize(r["sku"]) == normalize(sku) for r in chunk)))
+            batch = self.verifier(chunk, top_k=min(size, target - len(matched)) if preview else size,
                                   city=city, price_min=intent.price_min, price_max=intent.price_max,
-                                  include_out_of_stock=discovery is None and not catalogue_budget,
+                                  include_out_of_stock=direct_lookup and not capacity_term,
                                   **page_verification_options)
-            if page == 1 and intent.categories and intent.price_max is not None and not resolution.get("relaxedCategories"):
+            if page == 1 and intent.categories and intent.price_max is not None and not parent_buckets and not capacity_term:
                 option = batch.nearest_above_budget
                 if option and (nearest_above_budget is None or option["price"] < nearest_above_budget["price"]):
                     nearest_above_budget = option
-            # A preview can return before lower-ranked lookups finish. Leave
-            # that suffix available to the next cursor even for a small catalogue.
+            if preview and not batch.verification["candidate_count"]:
+                no_worker_available = True
+                break
+            # Advance only over the prefix the verifier actually checked.
             candidates.extend(chunk[:batch.verification["candidate_count"]] if preview else chunk)
             verification_ms += (time.monotonic() - verification_started) * 1000
             unknown += batch.verification["price_unverified_count"]
             stock_unknown += batch.verification["stock_unverified_count"]
             out_of_stock += batch.verification.get("out_of_stock_count", 0)
             matched.extend(record for record in batch
+                           if not capacity_term or (record.get("price_verified") and record.get("availability_status") == "in_stock")
                            if (not (has_budget or preview) or record.get("price_verified"))
                            and (not catalogue_budget or record.get("availability_status") == "in_stock"))
-            if preview and matched:
-                # Paint the verified prefix now. The cursor resumes at the first
-                # undisplayed candidate, even if this wave returned fewer than six.
-                break
         verified = matched[start:target]
-        short_preview = preview and 0 < len(matched) < target and len(candidates) < len(eligible)
-        partial = short_preview or (deadline is not None and time.monotonic() >= deadline)
+        partial = no_worker_available or (deadline is not None and time.monotonic() >= deadline)
         if partial:
             verified = [record for record in matched if record.get("price_verified")][:min(page_size, self.SLOW_PAGE_SIZE)]
             if not verified and nearest_above_budget is None:
                 raise SearchUnavailable("Search timed out before any product prices could be confirmed. Please retry.")
-        if candidates and unknown == len(candidates) and not matched:
+        can_check_nearby = bool(capacity_term and nearby and page == 1 and not exact_requested(query))
+        if candidates and unknown == len(candidates) and not matched and not can_check_nearby:
             raise SearchUnavailable("Current product prices unavailable; try again later")
-        if not matched and unknown and nearest_above_budget is None:
+        if not matched and unknown and nearest_above_budget is None and not can_check_nearby:
             raise SearchUnavailable("Cannot confirm budget matches while current prices are unavailable")
         if catalogue_budget and not matched and stock_unknown and nearest_above_budget is None:
             raise SearchUnavailable("Current product availability could not be verified")
@@ -1467,15 +1587,39 @@ class SmartSearch:
         if model_alternatives:
             related_eligible = sorted(other_models, key=rank)
         unconfirmed_terms = []
-        if (page == 1 and fallback and original_categories and allow_alternatives
+        if (page == 1 and intent.categories and allow_alternatives and not accessory
                 and not eligible and not related_eligible):
             required_terms = set(category_attributes)
             for scope in subtype_scopes:
                 required_terms.update(scope.get("requiredTerms", []))
             related_eligible, unconfirmed_terms = category_options(
-                query, original_records, original_categories, applied_brands, intent, required_terms)
+                query, records, intent.categories, applied_brands, intent, required_terms)
             related_eligible.sort(key=rank)
-        if not eligible and related_eligible and page == 1 and allow_alternatives:
+        nearby_size = None
+        if can_check_nearby and not verified:
+            nearby.sort(key=lambda pair: (abs(pair[0] - requested_size), pair[0], rank(pair[1])))
+            alternative_deadline = deadline or time.monotonic() + self.RESPONSE_SECONDS
+            for start_index in range(0, len(nearby), self.VERIFIED_BATCH_SIZE):
+                if time.monotonic() >= alternative_deadline:
+                    break
+                wave = nearby[start_index:start_index + self.VERIFIED_BATCH_SIZE]
+                sizes = {r["product_id"]: size for size, r in wave}
+                batch = self.verifier([r for _, r in wave], top_k=len(wave), city=city,
+                                      price_min=intent.price_min, price_max=intent.price_max,
+                                      include_out_of_stock=False, request_deadline=alternative_deadline)
+                available = [r for r in batch if r.get("price_verified") and r.get("stock_verified")
+                             and r.get("availability_status") == "in_stock"]
+                if available:
+                    nearby_size = sizes[available[0]["product_id"]]
+                    alternatives = [card(r) for r in available
+                                    if sizes[r["product_id"]] == nearby_size][:min(page_size, 6)]
+                    if unit == "ton":
+                        for alternative in alternatives:
+                            alternative["capacityTons"] = float(nearby_size)
+                    alternative_verification = batch.verification
+                    resolution.update(status="alternatives", relaxedAttributes=[capacity_term])
+                    break
+        elif not capacity_term and not eligible and related_eligible and page == 1 and allow_alternatives:
             limit = min(page_size, 6)
             candidates_to_check = min(12, len(related_eligible)) if unconfirmed_terms else limit
             batch = self.verifier(related_eligible[:candidates_to_check], top_k=candidates_to_check,
@@ -1494,7 +1638,7 @@ class SmartSearch:
             resolution.update(status="alternatives" if alternatives else "no_matches",
                               relaxedAttributes=unconfirmed_terms or ([intent.model] if model_alternatives else sorted(category_attributes)))
             if alternatives and unconfirmed_terms:
-                resolution.update(suggestedCategories=list(original_categories))
+                resolution.update(suggestedCategories=list(intent.categories))
         elif not eligible:
             resolution["status"] = "no_matches"
         requested_category = resolution["requestedCategory"]
@@ -1505,7 +1649,10 @@ class SmartSearch:
                 resolution.update(requestedCategory=mapping.source, matchType="semantic")
         category_notice = None
         price_alternative = nearest_above_budget if not matched else None
-        if price_alternative:
+        if nearby_size is not None:
+            category_notice = (f"No in-stock {requested_size:g} {unit} match was confirmed in {city}. "
+                               f"The closest size we verified is {nearby_size:g} {unit}.")
+        elif price_alternative:
             alternatives = [card(price_alternative)]
             resolution.update(status="alternatives", relaxedAttributes=["price_max"])
             cap = f"₹{intent.price_max:,.2f}".rstrip("0").rstrip(".")
@@ -1515,20 +1662,27 @@ class SmartSearch:
                 category_notice = f"We found no match within your {cap} budget among the products checked."
             category_notice += " This in-stock option in the same category is above your budget."
         elif alternatives and unconfirmed_terms:
-            category_notice = ("Available options in this category are shown below. "
-                               "Open a product to check its features.")
+            category_notice = (f"We could not confirm '{', '.join(unconfirmed_terms)}' in the product details. "
+                               "These in-stock alternatives match the remaining filters.")
         elif alternatives and model_alternatives:
             category_notice = f"Other models in the same category match your remaining requirements. Model {intent.model} was not found."
         elif alternatives:
             category_notice = (f"No matching {requested_category or 'requested subtype'} products were found in the searched catalogue window. "
                                "These are related alternatives; they do not meet the requested subtype. "
                                "Brand, budget and other specifications remain applied.")
+        elif capacity_term and not verified:
+            category_notice = (f"No in-stock {requested_size:g} {unit} match or nearby size "
+                               f"could be confirmed among the products checked in {city}.")
         elif not verified:
-            category_notice = (
-                f"The matching products checked are currently out of stock in {city}. Try another page or search."
-                if out_of_stock and not matched else
-                "No products matching all your requirements were found in the searched catalogue window."
-            )
+            if candidates and out_of_stock == len(candidates) and not matched:
+                category_notice = f"All products checked on this page are currently out of stock in {city}."
+            elif catalogue_budget and intent.price_min is not None and intent.price_max is None:
+                scope = ", ".join(intent.categories) or "catalogue"
+                floor = f"{intent.price_min:,.2f}".rstrip("0").rstrip(".")
+                category_notice = (f"No in-stock {scope} products priced at ₹{floor} "
+                                   f"or more were found among the products checked in {city}.")
+            else:
+                category_notice = "No products matching all your requirements were found in the searched catalogue window."
             if not selected and page == 1 and not intent.categories and not eligible and (intent.model or intent.attributes):
                 resolution["status"] = "clarification_required"
                 category_notice = "Which type of product are you looking for? Try adding its category or checking the model name."
@@ -1619,3 +1773,1800 @@ class SmartSearch:
         if fallback:
             result["fallbackReason"] = fallback
         return result
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
