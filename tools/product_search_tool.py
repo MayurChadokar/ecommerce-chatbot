@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Optional
 from pydantic import BaseModel, Field
 from langchain_core.tools import tool
-from product_index import EMBEDDING_MODEL, IndexSettings, connect_index, product_url
+from product_index import EMBEDDING_MODEL, IndexSettings, connect_index, product_matches, product_url
 from product_pricing import pricing_fields
 from product_availability import availability_fields
 from live_product_enrichment import enabled as live_enabled, enrich, live_card_fields, VERIFICATION_NOTICE
@@ -203,15 +203,12 @@ class ProductSearchTool:
             verify_live = live_enabled()
             if price_filter and not verify_live:
                 filters["price"] = price_filter
-            vector = self.model.encode(query, normalize_embeddings=True).tolist()
             # Fetch a wider candidate set before applying strict intent filters.
             # The final public result remains limited to the requested top_k.
             laptop_budget = bool(categories and verify_live and price_filter)
-            response = self.index.query(vector=vector, namespace=self.settings.namespace,
-                                        top_k=max(top_k, 60 if laptop_budget else 20),
-                                        include_metadata=True, filter=filters)
+            matches = product_matches(self, query, max(top_k, 60 if laptop_budget else 20), filters)
             results = []
-            for match in response.matches:
+            for match in matches:
                 record = self._record(match.id, match.metadata or {}, match.score)
                 if record and (not categories or record["category"] in categories):
                     results.append(record)

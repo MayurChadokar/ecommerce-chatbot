@@ -9,6 +9,15 @@ EMBEDDING_MODEL = "sentence-transformers/all-MiniLM-L6-v2"
 EMBEDDING_DIMENSION = 384
 
 
+def product_matches(source, query, limit, filters, *, vectors=None, **query_options):
+    """Retrieve ranked catalogue candidates for chat tools and website search."""
+    cache = {} if vectors is None else vectors
+    if query not in cache:
+        cache[query] = source.model.encode(query, normalize_embeddings=True).tolist()
+    return source.index.query(vector=cache[query], namespace=source.settings.namespace,
+                              top_k=limit, include_metadata=True, filter=filters, **query_options).matches
+
+
 @dataclass(frozen=True)
 class IndexSettings:
     api_key: str
