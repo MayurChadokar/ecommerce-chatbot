@@ -553,13 +553,16 @@ def _build_model(model_name):
 # Use a second model only when the primary provider request fails. This keeps
 # tool schemas and the customer-facing JSON contract unchanged.
 response_model = _build_model(PRIMARY_GEMINI_MODEL)
-fallback_response_model = _build_model(FALLBACK_GEMINI_MODEL) if FALLBACK_GEMINI_MODEL != PRIMARY_GEMINI_MODEL else None
-product_discovery = SmartSearch(product_search_instance, response_model, fallback_client=fallback_response_model)
+product_discovery = SmartSearch(product_search_instance, response_model)
 tools.append(create_product_discovery_tool(product_discovery))
 model = response_model.bind_tools(tools)
-fallback_model = fallback_response_model.bind_tools(tools) if fallback_response_model else None
+fallback_model = (
+    _build_model(FALLBACK_GEMINI_MODEL).bind_tools(tools)
+    if FALLBACK_GEMINI_MODEL != PRIMARY_GEMINI_MODEL else None
+)
 # Render tool results with a client that has no tools bound. A prompt saying
 # "do not call tools again" alone did not prevent a second, unrelated bulk call.
+fallback_response_model = fallback_model.bound if fallback_model else None
 
 # Test the model with tools
 # res=model.invoke(f"What is the weather in Berlin on {datetime.today()}?")
