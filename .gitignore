@@ -1,4 +1,3 @@
-.env
 # Product exports and vectors are local/private build artifacts.
 /data/product-index/
 /artifacts/product-index/
@@ -18,7 +17,6 @@ utiles/
 
 __pycache__/
 
-.env*
 .history/.gitignore_20250901185444
 .history/.gitignore_20250902121504
 .history/.gitignore_20250902121503
@@ -41,3 +39,5 @@ venv/
 # Editor/OS leftovers and local backups.
 *.backup
 .DS_Store
+config.bat
+node_modules
